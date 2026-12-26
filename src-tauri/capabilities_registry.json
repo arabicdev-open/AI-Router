@@ -1,0 +1,363 @@
+{
+  "version": "2026-12-24",
+  "description": "Local offline capability & trait registry for late-2026 free AI API models",
+  "models": [
+    {
+      "pattern": "gemini-3.8-flash",
+      "provider_hint": "google_gemini",
+      "capabilities": {
+        "text": true,
+        "vision": true,
+        "image_gen": false,
+        "video": true,
+        "audio_in": true,
+        "audio_out": false,
+        "tools": true,
+        "reasoning": true,
+        "json": true
+      },
+      "traits": {
+        "coding": true,
+        "fast": true,
+        "realtime": false
+      },
+      "context_window": 1000000
+    },
+    {
+      "pattern": "gemini-3.6-flash",
+      "provider_hint": "google_gemini",
+      "capabilities": {
+        "text": true,
+        "vision": true,
+        "image_gen": false,
+        "video": true,
+        "audio_in": true,
+        "audio_out": false,
+        "tools": true,
+        "reasoning": true,
+        "json": true
+      },
+      "traits": {
+        "coding": true,
+        "fast": true,
+        "realtime": false
+      },
+      "context_window": 1000000
+    },
+    {
+      "pattern": "gemini-3.5-flash-lite",
+      "provider_hint": "google_gemini",
+      "capabilities": {
+        "text": true,
+        "vision": true,
+        "image_gen": false,
+        "video": false,
+        "audio_in": true,
+        "audio_out": false,
+        "tools": true,
+        "reasoning": false,
+        "json": true
+      },
+      "traits": {
+        "coding": false,
+        "fast": true,
+        "realtime": true
+      },
+      "context_window": 1000000
+    },
+    {
+      "pattern": "gemini-live",
+      "provider_hint": "google_gemini",
+      "capabilities": {
+        "text": true,
+        "vision": true,
+        "image_gen": false,
+        "video": true,
+        "audio_in": true,
+        "audio_out": true,
+        "tools": true,
+        "reasoning": false,
+        "json": false
+      },
+      "traits": {
+        "coding": false,
+        "fast": true,
+        "realtime": true
+      },
+      "context_window": 128000
+    },
+    {
+      "pattern": "gemma-4",
+      "provider_hint": "any",
+      "capabilities": {
+        "text": true,
+        "vision": true,
+        "image_gen": false,
+        "video": false,
+        "audio_in": false,
+        "audio_out": false,
+        "tools": true,
+        "reasoning": false,
+        "json": true
+      },
+      "traits": {
+        "coding": true,
+        "fast": true,
+        "realtime": false
+      },
+      "context_window": 128000
+    },
+    {
+      "pattern": "qwen/qwen3.8-27b",
+      "provider_hint": "groq",
+      "capabilities": {
+        "text": true,
+        "vision": true,
+        "image_gen": false,
+        "video": false,
+        "audio_in": false,
+        "audio_out": false,
+        "tools": true,
+        "reasoning": true,
+        "json": true
+      },
+      "traits": {
+        "coding": true,
+        "fast": true,
+        "realtime": true
+      },
+      "context_window": 131072
+    },
+    {
+      "pattern": "openai/gpt-oss-120b",
+      "provider_hint": "any",
+      "capabilities": {
+        "text": true,
+        "vision": false,
+        "image_gen": false,
+        "video": false,
+        "audio_in": false,
+        "audio_out": false,
+        "tools": true,
+        "reasoning": true,
+        "json": true
+      },
+      "traits": {
+        "coding": true,
+        "fast": true,
+        "realtime": false
+      },
+      "context_window": 131072
+    },
+    {
+      "pattern": "openai/gpt-oss-20b",
+      "provider_hint": "any",
+      "capabilities": {
+        "text": true,
+        "vision": false,
+        "image_gen": false,
+        "video": false,
+        "audio_in": false,
+        "audio_out": false,
+        "tools": true,
+        "reasoning": false,
+        "json": true
+      },
+      "traits": {
+        "coding": false,
+        "fast": true,
+        "realtime": true
+      },
+      "context_window": 131072
+    },
+    {
+      "pattern": "whisper-large-v3",
+      "provider_hint": "any",
+      "capabilities": {
+        "text": false,
+        "vision": false,
+        "image_gen": false,
+        "video": false,
+        "audio_in": true,
+        "audio_out": false,
+        "tools": false,
+        "reasoning": false,
+        "json": true
+      },
+      "traits": {
+        "coding": false,
+        "fast": true,
+        "realtime": true
+      },
+      "context_window": 0
+    },
+    {
+      "pattern": "orpheus-arabic-saudi",
+      "provider_hint": "groq",
+      "capabilities": {
+        "text": false,
+        "vision": false,
+        "image_gen": false,
+        "video": false,
+        "audio_in": false,
+        "audio_out": true,
+        "tools": false,
+        "reasoning": false,
+        "json": false
+      },
+      "traits": {
+        "coding": false,
+        "fast": true,
+        "realtime": true
+      },
+      "context_window": 0
+    },
+    {
+      "pattern": "glm-4.7-flash",
+      "provider_hint": "any",
+      "capabilities": {
+        "text": true,
+        "vision": false,
+        "image_gen": false,
+        "video": false,
+        "audio_in": false,
+        "audio_out": false,
+        "tools": true,
+        "reasoning": true,
+        "json": true
+      },
+      "traits": {
+        "coding": true,
+        "fast": true,
+        "realtime": false
+      },
+      "context_window": 200000
+    },
+    {
+      "pattern": "glm-4.6v-flash",
+      "provider_hint": "any",
+      "capabilities": {
+        "text": true,
+        "vision": true,
+        "image_gen": false,
+        "video": true,
+        "audio_in": false,
+        "audio_out": false,
+        "tools": true,
+        "reasoning": false,
+        "json": true
+      },
+      "traits": {
+        "coding": false,
+        "fast": true,
+        "realtime": false
+      },
+      "context_window": 128000
+    },
+    {
+      "pattern": "nemotron-3.5-super-vl",
+      "provider_hint": "any",
+      "capabilities": {
+        "text": true,
+        "vision": true,
+        "image_gen": false,
+        "video": false,
+        "audio_in": false,
+        "audio_out": false,
+        "tools": true,
+        "reasoning": true,
+        "json": true
+      },
+      "traits": {
+        "coding": true,
+        "fast": false,
+        "realtime": false
+      },
+      "context_window": 1000000
+    },
+    {
+      "pattern": "flux-1-schnell",
+      "provider_hint": "cloudflare",
+      "capabilities": {
+        "text": false,
+        "vision": false,
+        "image_gen": true,
+        "video": false,
+        "audio_in": false,
+        "audio_out": false,
+        "tools": false,
+        "reasoning": false,
+        "json": false
+      },
+      "traits": {
+        "coding": false,
+        "fast": true,
+        "realtime": false
+      },
+      "context_window": 0
+    },
+    {
+      "pattern": "flux-2-dev",
+      "provider_hint": "cloudflare",
+      "capabilities": {
+        "text": false,
+        "vision": false,
+        "image_gen": true,
+        "video": false,
+        "audio_in": false,
+        "audio_out": false,
+        "tools": false,
+        "reasoning": false,
+        "json": false
+      },
+      "traits": {
+        "coding": false,
+        "fast": false,
+        "realtime": false
+      },
+      "context_window": 0
+    },
+    {
+      "pattern": "llama-4-scout",
+      "provider_hint": "any",
+      "capabilities": {
+        "text": true,
+        "vision": true,
+        "image_gen": false,
+        "video": false,
+        "audio_in": false,
+        "audio_out": false,
+        "tools": true,
+        "reasoning": false,
+        "json": true
+      },
+      "traits": {
+        "coding": true,
+        "fast": true,
+        "realtime": false
+      },
+      "context_window": 131072
+    },
+    {
+      "pattern": "command-a-vision",
+      "provider_hint": "cohere",
+      "capabilities": {
+        "text": true,
+        "vision": true,
+        "image_gen": false,
+        "video": false,
+        "audio_in": false,
+        "audio_out": false,
+        "tools": true,
+        "reasoning": false,
+        "json": true
+      },
+      "traits": {
+        "coding": false,
+        "fast": false,
+        "realtime": false
+      },
+      "context_window": 128000
+    }
+  ]
+}
