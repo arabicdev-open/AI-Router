@@ -13,12 +13,19 @@
 
 ## قبل أول إصدار
 
-1. عدّل `plugins.updater.endpoints` في `src-tauri/tauri.conf.json` واستبدل
-   `https://github.com/OWNER/REPO/...` بمالك واسم مستودع GitHub الفعلي.
+1. ~~عدّل `plugins.updater.endpoints`~~ — مضبوط مسبقاً على
+   `https://github.com/arabicdev-open/AI-Router/releases/latest/download/latest.json`.
 2. أضف أسرار المستودع (Settings → Secrets and variables → Actions):
    - `TAURI_SIGNING_PRIVATE_KEY`: محتوى ملف المفتاح الخاص كاملاً.
    - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: فارغ (المفتاح مولّد بدون كلمة مرور)؛
      أو كلمة المرور إن أعدت توليده بكلمة.
+3. اربط المستودع المحلي بالـremote وادفع:
+
+```bash
+git remote add origin https://github.com/arabicdev-open/AI-Router.git
+git branch -M main
+git push -u origin main
+```
 
 ## إصدار نسخة
 
