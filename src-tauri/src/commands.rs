@@ -362,3 +362,40 @@ pub async fn get_usage_analytics(
         Ok(db::UsageAnalyticsSnapshot::default())
     }
 }
+
+#[tauri::command]
+pub async fn query_ledger(
+    info: State<'_, AppRuntimeInfo>,
+    filters: db::LedgerFilters,
+    page: i64,
+    page_size: i64,
+) -> Result<db::LedgerPage, String> {
+    let pool_guard = info.db_pool.read().await;
+    if let Some(pool) = pool_guard.as_ref() {
+        db::query_ledger(pool, &filters, page, page_size)
+            .await
+            .map_err(|e| format!("تعذر الاستعلام عن سجل الطلبات: {}", e))
+    } else {
+        Ok(db::LedgerPage {
+            rows: vec![],
+            total: 0,
+            page: page.max(1),
+            page_size: page_size.clamp(1, 200),
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn export_ledger_csv(
+    info: State<'_, AppRuntimeInfo>,
+    filters: db::LedgerFilters,
+) -> Result<String, String> {
+    let pool_guard = info.db_pool.read().await;
+    if let Some(pool) = pool_guard.as_ref() {
+        db::export_ledger_csv(pool, &filters)
+            .await
+            .map_err(|e| format!("تعذر تصدير سجل الطلبات: {}", e))
+    } else {
+        Ok(String::new())
+    }
+}

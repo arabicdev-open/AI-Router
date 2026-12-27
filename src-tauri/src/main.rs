@@ -194,7 +194,9 @@ fn main() {
             commands::get_diagnostics_info,
             commands::get_autostart_enabled,
             commands::set_autostart_enabled,
-            commands::get_usage_analytics
+            commands::get_usage_analytics,
+            commands::query_ledger,
+            commands::export_ledger_csv
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { .. } = event {

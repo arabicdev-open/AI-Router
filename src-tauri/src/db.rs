@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use crate::models::{
     ApiKeyConfig, BackupPayloadV3, BillingTag, BucketStatus, CapAction, ModelCapabilities,
     MultiKeyPolicy, ProfileKeyItem, ProviderDef, RequirementType, RoutingProfile, UsageRecord,
@@ -540,6 +540,187 @@ pub async fn record_usage_ledger(pool: &SqlitePool, rec: &UsageRecord) -> Result
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Request ledger viewer: paginated, filterable rows from usage_ledger.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LedgerRow {
+    pub id: i64,
+    pub timestamp_utc: String,
+    pub profile_slug: String,
+    pub app_id: Option<String>,
+    pub provider_id: String,
+    pub key_id: String,
+    pub billing_tag: String,
+    pub remote_model_id: String,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub computed_cost_usd: f64,
+    pub estimated_saved_usd: f64,
+    pub latency_ms: i64,
+    pub http_status: i64,
+    pub failover_triggered: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerFilters {
+    pub provider_id: Option<String>,
+    pub app_id: Option<String>,
+    pub key_id: Option<String>,
+    pub remote_model_id: Option<String>,
+    /// When true only rows with http_status >= 400 are returned.
+    pub errors_only: Option<bool>,
+    /// Inclusive lower bound, e.g. "2026-01-01" (compared lexically, SQLite TEXT dates).
+    pub from_utc: Option<String>,
+    /// Inclusive upper bound, e.g. "2026-01-31" (a date covers the whole day: "T23:59" is appended by the caller if needed).
+    pub to_utc: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerPage {
+    pub rows: Vec<LedgerRow>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+}
+
+fn push_ledger_where<'a>(qb: &mut sqlx::QueryBuilder<'a, sqlx::Sqlite>, f: &LedgerFilters)
+where
+    sqlx::Sqlite: 'a,
+{
+    if let Some(v) = f.provider_id.as_deref().filter(|v| !v.is_empty()) {
+        qb.push(" AND provider_id = ");
+        qb.push_bind(v.to_string());
+    }
+    if let Some(v) = f.app_id.as_deref().filter(|v| !v.is_empty()) {
+        qb.push(" AND app_id = ");
+        qb.push_bind(v.to_string());
+    }
+    if let Some(v) = f.key_id.as_deref().filter(|v| !v.is_empty()) {
+        qb.push(" AND key_id = ");
+        qb.push_bind(v.to_string());
+    }
+    if let Some(v) = f.remote_model_id.as_deref().filter(|v| !v.is_empty()) {
+        qb.push(" AND remote_model_id LIKE '%' || ");
+        qb.push_bind(v.to_string());
+        qb.push(" || '%'");
+    }
+    if f.errors_only.unwrap_or(false) {
+        qb.push(" AND http_status >= 400");
+    }
+    if let Some(v) = f.from_utc.as_deref().filter(|v| !v.is_empty()) {
+        qb.push(" AND timestamp_utc >= ");
+        qb.push_bind(v.to_string());
+    }
+    if let Some(v) = f.to_utc.as_deref().filter(|v| !v.is_empty()) {
+        qb.push(" AND timestamp_utc <= ");
+        qb.push_bind(v.to_string());
+    }
+}
+
+/// Paginated, filterable request ledger (newest first).
+pub async fn query_ledger(
+    pool: &SqlitePool,
+    filters: &LedgerFilters,
+    page: i64,
+    page_size: i64,
+) -> Result<LedgerPage, sqlx::Error> {
+    let page = page.max(1);
+    let page_size = page_size.clamp(1, 200);
+
+    let mut count_qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        "SELECT COUNT(*) AS n FROM usage_ledger WHERE 1 = 1",
+    );
+    push_ledger_where(&mut count_qb, filters);
+    let total: i64 = count_qb
+        .build()
+        .fetch_one(pool)
+        .await?
+        .try_get("n")?;
+
+    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        "SELECT id, timestamp_utc, profile_slug, app_id, provider_id, key_id, billing_tag, \
+         remote_model_id, prompt_tokens, completion_tokens, computed_cost_usd, \
+         estimated_saved_usd, latency_ms, http_status, failover_triggered \
+         FROM usage_ledger WHERE 1 = 1",
+    );
+    push_ledger_where(&mut qb, filters);
+    qb.push(" ORDER BY id DESC LIMIT ");
+    qb.push_bind(page_size);
+    qb.push(" OFFSET ");
+    qb.push_bind((page - 1) * page_size);
+
+    let rows = qb.build().fetch_all(pool).await?;
+    let ledger: Vec<LedgerRow> = rows
+        .iter()
+        .map(|r| LedgerRow {
+            id: r.try_get("id").unwrap_or(0),
+            timestamp_utc: r.try_get("timestamp_utc").unwrap_or_default(),
+            profile_slug: r.try_get("profile_slug").unwrap_or_default(),
+            app_id: r.try_get("app_id").ok(),
+            provider_id: r.try_get("provider_id").unwrap_or_default(),
+            key_id: r.try_get("key_id").unwrap_or_default(),
+            billing_tag: r.try_get("billing_tag").unwrap_or_default(),
+            remote_model_id: r.try_get("remote_model_id").unwrap_or_default(),
+            prompt_tokens: r.try_get("prompt_tokens").unwrap_or(0),
+            completion_tokens: r.try_get("completion_tokens").unwrap_or(0),
+            computed_cost_usd: r.try_get("computed_cost_usd").unwrap_or(0.0),
+            estimated_saved_usd: r.try_get("estimated_saved_usd").unwrap_or(0.0),
+            latency_ms: r.try_get("latency_ms").unwrap_or(0),
+            http_status: r.try_get("http_status").unwrap_or(200),
+            failover_triggered: r.try_get::<i64, _>("failover_triggered").unwrap_or(0) != 0,
+        })
+        .collect();
+
+    Ok(LedgerPage { rows: ledger, total, page, page_size })
+}
+
+/// Export up to 10,000 filtered ledger rows as CSV (newest first).
+pub async fn export_ledger_csv(
+    pool: &SqlitePool,
+    filters: &LedgerFilters,
+) -> Result<String, sqlx::Error> {
+    let page = query_ledger(pool, filters, 1, 10_000).await?;
+    let mut out = String::from(
+        "id,timestamp_utc,profile_slug,app_id,provider_id,key_id,billing_tag,remote_model_id,\
+         prompt_tokens,completion_tokens,computed_cost_usd,estimated_saved_usd,latency_ms,\
+         http_status,failover_triggered\n",
+    );
+    for r in &page.rows {
+        let cols = vec![
+            r.id.to_string(),
+            csv_escape(&r.timestamp_utc),
+            csv_escape(&r.profile_slug),
+            csv_escape(r.app_id.as_deref().unwrap_or("")),
+            csv_escape(&r.provider_id),
+            csv_escape(&r.key_id),
+            csv_escape(&r.billing_tag),
+            csv_escape(&r.remote_model_id),
+            r.prompt_tokens.to_string(),
+            r.completion_tokens.to_string(),
+            format!("{:.6}", r.computed_cost_usd),
+            format!("{:.6}", r.estimated_saved_usd),
+            r.latency_ms.to_string(),
+            r.http_status.to_string(),
+            if r.failover_triggered { "1".into() } else { "0".into() },
+        ];
+        out.push_str(&cols.join(","));
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
 /// Persist live quota/spend counters & cooldown status for a key back to SQLite so restarts never reset limits
 pub async fn persist_key_usage_counters(
     pool: &SqlitePool,
@@ -951,6 +1132,95 @@ mod tests {
             .await
             .expect("count usage_ledger");
         assert_eq!(count, 1);
+
+        pool.close().await;
+        cleanup_temp_db(&db_path);
+    }
+
+    #[tokio::test]
+    async fn query_ledger_filters_paginate_and_export_csv() {
+        let (pool, db_path) = setup_temp_db().await;
+        let prov = sample_provider();
+        upsert_provider(&pool, &prov).await.expect("upsert_provider");
+        upsert_api_key(&pool, &sample_free_key("k-led", &prov.id))
+            .await
+            .expect("upsert_api_key");
+        sqlx::query("INSERT INTO connected_apps (id, app_name) VALUES ('app-x', 'App X')")
+            .execute(&pool)
+            .await
+            .expect("insert connected_app");
+
+        let mk = |n: i64, status: u16, model: &str| UsageRecord {
+            profile_slug: "p".into(),
+            app_id: Some("app-x".into()),
+            provider_id: prov.id.clone(),
+            key_id: "k-led".into(),
+            billing_tag: BillingTag::Free,
+            remote_model_id: model.into(),
+            prompt_tokens: 10 * n,
+            completion_tokens: 5,
+            computed_cost_usd: 0.0,
+            estimated_saved_usd: 0.0,
+            latency_ms: n,
+            http_status: status,
+            failover_triggered: status >= 400,
+        };
+        for i in 1..=12 {
+            let rec = if i % 4 == 0 {
+                mk(i, 429, "llama-3.3-70b")
+            } else {
+                mk(i, 200, "llama-3.3-70b")
+            };
+            record_usage_ledger(&pool, &rec).await.expect("record");
+        }
+
+        // No filters: total 12, first page of 5, newest first.
+        let page = query_ledger(&pool, &LedgerFilters::default(), 1, 5)
+            .await
+            .expect("query_ledger");
+        assert_eq!(page.total, 12);
+        assert_eq!(page.rows.len(), 5);
+        assert_eq!(page.rows[0].prompt_tokens, 120);
+
+        // Second page.
+        let page2 = query_ledger(&pool, &LedgerFilters::default(), 2, 5)
+            .await
+            .expect("query_ledger p2");
+        assert_eq!(page2.rows.len(), 5);
+        assert_eq!(page2.rows[0].prompt_tokens, 70);
+
+        // errors_only filter.
+        let errs = query_ledger(
+            &pool,
+            &LedgerFilters { errors_only: Some(true), ..Default::default() },
+            1,
+            50,
+        )
+        .await
+        .expect("query_ledger errors");
+        assert_eq!(errs.total, 3);
+        assert!(errs.rows.iter().all(|r| r.http_status >= 400));
+
+        // Model LIKE filter.
+        let m = query_ledger(
+            &pool,
+            &LedgerFilters {
+                remote_model_id: Some("70b".into()),
+                ..Default::default()
+            },
+            1,
+            50,
+        )
+        .await
+        .expect("query_ledger model");
+        assert_eq!(m.total, 12);
+
+        // CSV export: header + 12 rows, commas escaped.
+        let csv = export_ledger_csv(&pool, &LedgerFilters::default())
+            .await
+            .expect("export csv");
+        assert!(csv.starts_with("id,timestamp_utc"));
+        assert_eq!(csv.lines().count(), 13);
 
         pool.close().await;
         cleanup_temp_db(&db_path);

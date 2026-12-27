@@ -687,6 +687,19 @@ impl RouterState {
         }
     }
 
+    /// Hard exhaustion with a provider-advertised reset time (from rate-limit headers).
+    pub fn mark_hard_exhausted_until(&mut self, bucket_id: &str, seconds: i64) {
+        let until = (Utc::now() + Duration::seconds(seconds)).to_rfc3339();
+        if let Some(b) = self.buckets.get_mut(bucket_id) {
+            b.status = BucketStatus::HardExhausted;
+            b.cooldown_until_utc = Some(until.clone());
+        }
+        if let Some(k) = self.api_keys.get_mut(bucket_id) {
+            k.status = BucketStatus::HardExhausted;
+            k.cooldown_until_utc = Some(until);
+        }
+    }
+
     pub fn mark_error_disabled(&mut self, bucket_id: &str) {
         if let Some(b) = self.buckets.get_mut(bucket_id) {
             b.status = BucketStatus::ErrorDisabled;

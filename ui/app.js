@@ -180,6 +180,16 @@
         modelSearch: '', modelBilling: 'all', modelPrivacyOnly: false, modelCaps: [],
         analyticsRange: 'month', analyticsSubTab: 'keys', analyticsBilling: 'all'
       },
+      ledger: {
+        // Demo rows shown without Tauri; replaced by real data via query_ledger.
+        rows: [
+          { id: 3, timestamp_utc: '2026-01-15 14:32:07', profile_slug: 'coding', app_id: 'OpenCode', provider_id: 'p-groq', key_id: 'k-groq-1', billing_tag: 'free', remote_model_id: 'gpt-oss-120b', prompt_tokens: 1240, completion_tokens: 862, computed_cost_usd: 0, estimated_saved_usd: 0.0021, latency_ms: 190, http_status: 200, failover_triggered: false },
+          { id: 2, timestamp_utc: '2026-01-15 14:31:44', profile_slug: 'coding', app_id: 'OpenCode', provider_id: 'p-google', key_id: 'k-gemini-1', billing_tag: 'free', remote_model_id: 'gemini-3.8-flash', prompt_tokens: 980, completion_tokens: 610, computed_cost_usd: 0, estimated_saved_usd: 0.0016, latency_ms: 420, http_status: 429, failover_triggered: true },
+          { id: 1, timestamp_utc: '2026-01-15 14:30:59', profile_slug: 'coding', app_id: 'Claude Code', provider_id: 'p-openai-paid', key_id: 'k-openai-dev-1', billing_tag: 'paid', remote_model_id: 'gpt-5.4-codex', prompt_tokens: 2100, completion_tokens: 1450, computed_cost_usd: 0.0196, estimated_saved_usd: 0, latency_ms: 480, http_status: 200, failover_triggered: false }
+        ],
+        total: 128, page: 1, pageSize: 25, loaded: false,
+        model: '', errorsOnly: false, from: '', to: ''
+      },
       expandedProviders: {},
       expandedBadges: {},
       pendingConfirm: null,
@@ -875,6 +885,8 @@
         const byP = {};
         filteredKeys.forEach(k => { if (!byP[k.providerId]) byP[k.providerId] = { n: 0, req: 0, tok: 0, cost: 0, lat: 0 }; byP[k.providerId].n++; byP[k.providerId].req += Math.round(k.usedRpd * mult); byP[k.providerId].tok += Math.round(k.usedTokens * mult); byP[k.providerId].cost += (k.billingType === 'paid' ? k.spentUsd * mult : 0); byP[k.providerId].lat += (k.latencyMs || 350); });
         tableHtml = `<table><thead><tr><th>المزود</th><th>المفاتيح</th><th>الطلبات</th><th>التوكنات</th><th>متوسط السرعة</th><th>التكلفة</th></tr></thead><tbody>${Object.entries(byP).map(([pid, d]) => `<tr><td class="font-bold">${escapeHtml(getProvider(pid)?.name || pid)}</td><td class="mono">${d.n}</td><td class="mono">${formatNum(d.req)}</td><td class="mono">${formatNum(d.tok)}</td><td class="mono">${Math.round(d.lat / d.n)} ms</td><td class="mono font-bold">${formatUsd(d.cost)}</td></tr>`).join('')}</tbody></table>`;
+      } else if (f.analyticsSubTab === 'ledger') {
+        tableHtml = renderLedgerPanelHtml();
       } else {
         tableHtml = `<table><thead><tr><th>التطبيق المرتبط</th><th>القائمة</th><th>الطلبات</th><th>التوكنات</th><th>المدفوع</th><th>التوفير المجاني</th></tr></thead><tbody>${state.connectedApps.map(a => `<tr><td class="font-bold">${escapeHtml(a.name)}</td><td><span class="badge badge-accent mono">/${escapeHtml(a.listSlug)}</span></td><td class="mono">${formatNum(Math.round(a.requests * mult))}</td><td class="mono">${formatNum(Math.round(a.tokens * mult))}</td><td class="mono">${formatUsd(a.paidUsd * mult)}</td><td class="mono font-bold" style="color:var(--free-text)">${formatUsd(a.savedUsd * mult)}</td></tr>`).join('')}</tbody></table>`;
       }
@@ -905,6 +917,7 @@
               <button class="chip" aria-pressed="${f.analyticsSubTab === 'models'}" data-action="analytics-subtab" data-val="models">حسب النموذج</button>
               <button class="chip" aria-pressed="${f.analyticsSubTab === 'providers'}" data-action="analytics-subtab" data-val="providers">حسب المزود</button>
               <button class="chip" aria-pressed="${f.analyticsSubTab === 'apps'}" data-action="analytics-subtab" data-val="apps">حسب التطبيق</button>
+              <button class="chip" aria-pressed="${f.analyticsSubTab === 'ledger'}" data-action="analytics-subtab" data-val="ledger">سجل الطلبات</button>
             </div>
             <div class="chip-group">
               <button class="chip" aria-pressed="${f.analyticsBilling === 'all'}" data-action="analytics-billing" data-val="all">الكل</button>
@@ -916,6 +929,120 @@
         </div>
       `;
       renderAnalyticsCharts(filteredKeys, mult);
+      if (f.analyticsSubTab === 'ledger') {
+        bindLedgerControls();
+        if (hasTauriInvoke() && !state.ledger.loaded) loadLedger();
+      }
+    }
+
+    /* ---- Request ledger (سجل الطلبات) ---- */
+    function renderLedgerPanelHtml() {
+      const L = state.ledger;
+      const maxPage = Math.max(1, Math.ceil(L.total / L.pageSize));
+      const rowsHtml = L.rows.length ? L.rows.map(r => {
+        const p = getProvider(r.provider_id);
+        const k = state.keys.find(x => x.id === r.key_id);
+        const isErr = (r.http_status || 200) >= 400;
+        const toks = (r.prompt_tokens || 0) + (r.completion_tokens || 0);
+        return `<tr>
+          <td class="mono text-xs">${escapeHtml(r.timestamp_utc || '')}</td>
+          <td class="text-sec">${escapeHtml(p ? p.name : (r.provider_id || '-'))}</td>
+          <td>${escapeHtml(k ? k.name : (r.key_id || '-'))}</td>
+          <td class="text-sec">${escapeHtml(r.app_id || '—')}</td>
+          <td><span class="mono">${escapeHtml(r.remote_model_id || '-')}</span>${r.failover_triggered ? ' <span class="badge badge-accent">فيلوفير</span>' : ''}</td>
+          <td class="mono">${formatNum(toks)}</td>
+          <td class="mono font-bold">${formatUsd(r.computed_cost_usd || 0)}</td>
+          <td class="mono">${r.latency_ms || 0} ms</td>
+          <td>${isErr ? `<span class="badge" style="background:var(--danger-soft);color:var(--danger-text);">${r.http_status}</span>` : '<span class="badge badge-free">200</span>'}</td>
+        </tr>`;
+      }).join('') : `<tr><td colspan="9" style="text-align:center;padding:24px;" class="text-muted">لا توجد طلبات مطابقة للفلاتر.</td></tr>`;
+      return `
+        <div class="stack-sm" style="width:100%;">
+          <div class="flex-between" style="flex-wrap:wrap;gap:10px;">
+            <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+              <input class="input" id="ledgerModel" placeholder="تصفية باسم النموذج..." style="width:190px;" value="${escapeHtml(L.model)}" />
+              <label class="text-xs" style="display:flex;gap:6px;align-items:center;">من <input type="date" id="ledgerFrom" value="${escapeHtml(L.from)}" style="max-width:150px;" /></label>
+              <label class="text-xs" style="display:flex;gap:6px;align-items:center;">إلى <input type="date" id="ledgerTo" value="${escapeHtml(L.to)}" style="max-width:150px;" /></label>
+              <label class="text-xs" style="display:flex;gap:6px;align-items:center;"><input type="checkbox" id="ledgerErrors" ${L.errorsOnly ? 'checked' : ''} /> الأخطاء فقط</label>
+            </div>
+            <div class="chip-group">
+              <button class="chip" data-action="ledger-refresh">تحديث</button>
+              <button class="chip" data-action="ledger-export">تصدير CSV</button>
+            </div>
+          </div>
+          <div class="table-wrap"><table><thead><tr><th>الوقت (UTC)</th><th>المزود</th><th>المفتاح</th><th>التطبيق</th><th>النموذج</th><th>التوكنات</th><th>التكلفة</th><th>المدة</th><th>الحالة</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>
+          <div class="flex-between text-xs">
+            <span class="text-muted">الإجمالي: ${formatNum(L.total)} طلب</span>
+            <div class="chip-group">
+              <button class="chip" data-action="ledger-page" data-val="-1" ${L.page <= 1 ? 'disabled' : ''}>السابق</button>
+              <span class="chip" style="cursor:default;">صفحة ${L.page} من ${maxPage}</span>
+              <button class="chip" data-action="ledger-page" data-val="1" ${L.page >= maxPage ? 'disabled' : ''}>التالي</button>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    function bindLedgerControls() {
+      const model = document.getElementById('ledgerModel');
+      const from = document.getElementById('ledgerFrom');
+      const to = document.getElementById('ledgerTo');
+      const errs = document.getElementById('ledgerErrors');
+      if (model) model.addEventListener('change', () => { state.ledger.model = model.value; state.ledger.page = 1; loadLedger(); });
+      if (from) from.addEventListener('change', () => { state.ledger.from = from.value; state.ledger.page = 1; loadLedger(); });
+      if (to) to.addEventListener('change', () => { state.ledger.to = to.value; state.ledger.page = 1; loadLedger(); });
+      if (errs) errs.addEventListener('change', () => { state.ledger.errorsOnly = errs.checked; state.ledger.page = 1; loadLedger(); });
+    }
+
+    function ledgerFiltersPayload() {
+      const L = state.ledger;
+      return {
+        providerId: null,
+        appId: null,
+        keyId: null,
+        remoteModelId: L.model ? L.model : null,
+        errorsOnly: !!L.errorsOnly,
+        fromUtc: L.from ? L.from + ' 00:00' : null,
+        toUtc: L.to ? L.to + ' 23:59' : null
+      };
+    }
+
+    async function loadLedger() {
+      if (!hasTauriInvoke()) { renderAnalytics(); if (window.lucide) lucide.createIcons(); return; }
+      const L = state.ledger;
+      try {
+        const page = await window.__TAURI__.core.invoke('query_ledger', {
+          filters: ledgerFiltersPayload(),
+          page: L.page,
+          pageSize: L.pageSize
+        });
+        if (page) {
+          L.rows = page.rows || [];
+          L.total = page.total || 0;
+          L.page = page.page || 1;
+          L.pageSize = page.pageSize || 25;
+          L.loaded = true;
+        }
+      } catch (e) { /* keep last good rows */ }
+      if (state.activeTab === 'analytics' && state.filters.analyticsSubTab === 'ledger') {
+        renderAnalytics();
+        if (window.lucide) lucide.createIcons();
+      }
+    }
+
+    async function exportLedgerCsv() {
+      if (!hasTauriInvoke()) return showToast('التصدير متاح داخل التطبيق فقط');
+      try {
+        const csv = await window.__TAURI__.core.invoke('export_ledger_csv', { filters: ledgerFiltersPayload() });
+        const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = 'request-ledger.csv';
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_e) {} }, 1500);
+        showToast('تم تصدير سجل الطلبات');
+      } catch (e) {
+        showToast('تعذر تصدير السجل', true);
+      }
     }
 
     function renderAnalyticsCharts(filteredKeys, mult) {
@@ -2564,6 +2691,15 @@ Model:    ${escapeHtml(l.slug)}</div>
       if (act === 'analytics-range') { state.filters.analyticsRange = btn.dataset.val; renderAnalytics(); if (window.lucide) lucide.createIcons(); return; }
       if (act === 'analytics-subtab') { state.filters.analyticsSubTab = btn.dataset.val; renderAnalytics(); if (window.lucide) lucide.createIcons(); return; }
       if (act === 'analytics-billing') { state.filters.analyticsBilling = btn.dataset.val; renderAnalytics(); if (window.lucide) lucide.createIcons(); return; }
+      if (act === 'ledger-refresh') { state.ledger.page = 1; loadLedger(); return; }
+      if (act === 'ledger-export') { exportLedgerCsv(); return; }
+      if (act === 'ledger-page') {
+        const d = parseInt(btn.dataset.val, 10) || 0;
+        const maxPage = Math.max(1, Math.ceil(state.ledger.total / state.ledger.pageSize));
+        state.ledger.page = Math.max(1, Math.min(state.ledger.page + d, maxPage));
+        loadLedger();
+        return;
+      }
       if (act === 'copy-text') return copyText(btn.dataset.text);
       if (act === 'test-connect') {
         const listName = btn.dataset.listName || '';

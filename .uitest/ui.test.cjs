@@ -23,7 +23,7 @@ function boot() {
   const { window } = dom;
   window.lucide = { createIcons: () => {} }; // stub icon renderer
   window.HTMLElement.prototype.scrollIntoView = () => {}; // jsdom stub
-  window.eval(appJs + "\n;window.__test = { get state() { return state; }, renderAll, renderModels, renderConnect, renderLists, openListModal, openAddStepModal, openKeyModal, openCommandPalette };");
+  window.eval(appJs + "\n;window.__test = { get state() { return state; }, renderAll, renderModels, renderConnect, renderLists, renderAnalytics, openListModal, openAddStepModal, openKeyModal, openCommandPalette };");
   return { dom, window };
 }
 
@@ -178,6 +178,36 @@ async function main() {
   window.__test.renderConnect();
   const connectHtml = doc.getElementById("view-connect").innerHTML;
   check("no hardcoded 'local-router-key' anywhere", !connectHtml.includes("local-router-key") && !doc.body.innerHTML.includes("local-router-key"));
+
+  console.log("== request ledger sub-tab (no Tauri -> demo rows) ==");
+  state.activeTab = "analytics";
+  state.filters.analyticsSubTab = "ledger";
+  window.__test.renderAnalytics();
+  check("ledger panel rendered", !!doc.getElementById("ledgerModel"));
+  check("demo ledger rows shown", doc.querySelectorAll("#view-analytics tbody tr").length >= 3, `rows=${doc.querySelectorAll("#view-analytics tbody tr").length}`);
+  check("pagination rendered", !!doc.querySelector('[data-action="ledger-page"][data-val="1"]'));
+  check("CSV export button present", !!doc.querySelector('[data-action="ledger-export"]'));
+  const errsCb = doc.getElementById("ledgerErrors");
+  check("errors-only filter present", !!errsCb);
+  errsCb.checked = true;
+  errsCb.dispatchEvent(new window.Event("change", { bubbles: true }));
+  await new Promise(r => setTimeout(r, 100));
+  check("errors-only toggles and re-renders", doc.getElementById("ledgerErrors")?.checked === true);
+  const nextBtn = doc.querySelector('[data-action="ledger-page"][data-val="1"]');
+  check("next enabled on demo data (128 rows)", nextBtn && !nextBtn.disabled);
+  click(window, nextBtn);
+  await new Promise(r => setTimeout(r, 100));
+  check("ledger page advances to 2", state.ledger.page === 2, `page=${state.ledger.page}`);
+  const prevBtn = doc.querySelector('[data-action="ledger-page"][data-val="-1"]');
+  click(window, prevBtn);
+  await new Promise(r => setTimeout(r, 100));
+  check("ledger page returns to 1", state.ledger.page === 1, `page=${state.ledger.page}`);
+  // model filter input re-renders panel with value preserved
+  const modelInp = doc.getElementById("ledgerModel");
+  modelInp.value = "gpt-oss";
+  modelInp.dispatchEvent(new window.Event("change", { bubbles: true }));
+  await new Promise(r => setTimeout(r, 100));
+  check("model filter persists after re-render", doc.getElementById("ledgerModel")?.value === "gpt-oss");
 
   console.log(`\n== RESULT: ${passed} passed, ${failed} failed ==`);
   if (failures.length) { console.log("Failures:\n  - " + failures.join("\n  - ")); process.exit(1); }

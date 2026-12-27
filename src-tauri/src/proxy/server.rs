@@ -1,6 +1,7 @@
 use crate::db;
 use crate::keychain::SecretStore;
 use crate::models::BucketStatus;
+use crate::proxy::ratelimit;
 use crate::proxy::router::{IncomingRequirements, RouterState};
 use axum::{
     body::Body,
@@ -448,6 +449,8 @@ async fn chat_completions_proxy(
                 }
                 Ok(r) => {
                     let code = r.status().as_u16();
+                    // Read the provider's rate-limit hints before the body consumes the response.
+                    let rl_hint = ratelimit::cooldown_from_headers(r.headers());
                     let err_body = r.text().await.unwrap_or_default();
                     let err_low = err_body.to_lowercase();
                     last_upstream_error = Some((code, err_body.clone()));
@@ -459,7 +462,12 @@ async fn chat_completions_proxy(
                         state.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
                         state.release_model_reservation(&key_cfg.id, &item.remote_model_id, res_tokens);
                         if code == 429 {
-                            let hard = err_low.contains("day") || err_low.contains("quota") || err_low.contains("rpd");
+                            // Prefer the provider's own reset hint over the body-text heuristic.
+                            let hard = rl_hint
+                                .map(|h| h.hard)
+                                .unwrap_or_else(|| {
+                                    err_low.contains("day") || err_low.contains("quota") || err_low.contains("rpd")
+                                });
                             // When the user defined per-model limits, a 429 almost
                             // always exhausts that specific model's quota (e.g.
                             // one Gemini model's daily quota), not the whole key:
@@ -471,23 +479,39 @@ async fn chat_completions_proxy(
                                     &key_cfg.id,
                                     &item.remote_model_id,
                                     if hard { BucketStatus::HardExhausted } else { BucketStatus::SoftCooldown },
-                                    if hard { None } else { Some(60) },
+                                    if hard {
+                                        rl_hint.map(|h| h.seconds)
+                                    } else {
+                                        Some(rl_hint.map(|h| h.seconds).unwrap_or(60))
+                                    },
                                 );
                             }
                         }
                         if let Some(k) = state.api_keys.get_mut(&key_cfg.id) {
                             if code == 429 {
-                                let hard = err_low.contains("day") || err_low.contains("quota") || err_low.contains("rpd");
+                                let hard = rl_hint
+                                    .map(|h| h.hard)
+                                    .unwrap_or_else(|| {
+                                        err_low.contains("day") || err_low.contains("quota") || err_low.contains("rpd")
+                                    });
                                 if has_model_limits {
                                     // The model was cooled above; the key itself stays available.
                                     Some(k.clone())
                                 } else if hard {
                                     k.status = BucketStatus::HardExhausted;
-                                    k.cooldown_until_utc = Some((Utc::now() + Duration::hours(12)).to_rfc3339());
+                                    k.cooldown_until_utc = Some(
+                                        (Utc::now() + Duration::seconds(
+                                            rl_hint.map(|h| h.seconds).unwrap_or(12 * 3600),
+                                        )).to_rfc3339(),
+                                    );
                                     Some(k.clone())
                                 } else {
                                     k.status = BucketStatus::SoftCooldown;
-                                    k.cooldown_until_utc = Some((Utc::now() + Duration::seconds(60)).to_rfc3339());
+                                    k.cooldown_until_utc = Some(
+                                        (Utc::now() + Duration::seconds(
+                                            rl_hint.map(|h| h.seconds).unwrap_or(60),
+                                        )).to_rfc3339(),
+                                    );
                                     Some(k.clone())
                                 }
                             } else if code == 401 || code == 402 || code == 403 {
@@ -613,13 +637,23 @@ async fn chat_completions_proxy(
             }
             Ok(r) => {
                 let code = r.status().as_u16();
+                let rl_hint = ratelimit::cooldown_from_headers(r.headers());
                 let err_body = r.text().await.unwrap_or_default().to_lowercase();
                 let mut state = ctx.router_state.write().await;
                 if code == 429 {
-                    if err_body.contains("day") || err_body.contains("quota") || err_body.contains("rpd") {
-                        state.mark_hard_exhausted(&model.bucket_id);
+                    let hard = rl_hint
+                        .map(|h| h.hard)
+                        .unwrap_or_else(|| {
+                            err_body.contains("day") || err_body.contains("quota") || err_body.contains("rpd")
+                        });
+                    if hard {
+                        if let Some(h) = rl_hint {
+                            state.mark_hard_exhausted_until(&model.bucket_id, h.seconds);
+                        } else {
+                            state.mark_hard_exhausted(&model.bucket_id);
+                        }
                     } else {
-                        state.mark_soft_cooldown(&model.bucket_id, 60);
+                        state.mark_soft_cooldown(&model.bucket_id, rl_hint.map(|h| h.seconds).unwrap_or(60));
                     }
                     continue;
                 } else if code == 401 || code == 402 || code == 403 {
