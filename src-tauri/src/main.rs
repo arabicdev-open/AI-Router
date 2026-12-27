@@ -204,8 +204,13 @@ fn main() {
         .expect("error while building tauri application");
 
     app.run(|_app_handle, event| {
-        if let RunEvent::ExitRequested { api, .. } = event {
-            api.prevent_exit();
+        if let RunEvent::ExitRequested { code, api, .. } = event {
+            // Only keep the app alive (in the tray) when the exit was requested by
+            // closing the last window (code == None). An explicit exit — the tray's
+            // "quit" item calling app.exit(0) — must be allowed through.
+            if code.is_none() {
+                api.prevent_exit();
+            }
         }
     });
 }

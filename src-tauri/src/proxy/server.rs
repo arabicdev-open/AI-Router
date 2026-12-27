@@ -35,16 +35,32 @@ pub fn build_router(ctx: Arc<ProxyContext>) -> Router {
         .with_state(ctx)
 }
 
+/// Constant-time byte-slice equality: no early exit on the first differing byte,
+/// so the comparison does not leak a timing side channel (CWE-208).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= (*x ^ *y) as usize;
+    }
+    diff == 0
+}
+
 fn check_auth(headers: &HeaderMap, expected_token: &str) -> bool {
-    if let Some(val) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        if let Some(token) = val.strip_prefix("Bearer ") {
-            return token.trim() == expected_token;
-        }
+    let supplied = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .or_else(|| {
+            headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+        });
+    match supplied {
+        Some(token) => constant_time_eq(token.as_bytes(), expected_token.as_bytes()),
+        None => false,
     }
-    if let Some(val) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
-        return val.trim() == expected_token;
-    }
-    false
 }
 
 fn extract_usage_tokens(body: &str, fallback_prompt: i64) -> (i64, i64) {
@@ -64,8 +80,19 @@ fn extract_usage_tokens(body: &str, fallback_prompt: i64) -> (i64, i64) {
     (fallback_prompt, 256)
 }
 
-async fn health_check() -> impl IntoResponse {
+async fn health_check(
+    State(ctx): State<Arc<ProxyContext>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&headers, &ctx.local_bearer_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Invalid local API token" })),
+        )
+            .into_response();
+    }
     Json(json!({ "status": "ok", "service": "local-ai-quota-router", "streaming": true }))
+        .into_response()
 }
 
 async fn list_virtual_models(
@@ -123,6 +150,8 @@ fn build_sse_stream_response_with_usage(
     latency_ms: i64,
     status_u16: u16,
     failover_triggered: bool,
+    res_tokens: i64,
+    res_cost_usd: f64,
 ) -> Response {
     use futures::StreamExt;
 
@@ -141,8 +170,7 @@ fn build_sse_stream_response_with_usage(
                 Ok(bytes) => {
                     if let Ok(text) = std::str::from_utf8(&bytes) {
                         line_buf.push_str(text);
-                        while let Some(pos) = line_buf.find('
-') {
+                        while let Some(pos) = line_buf.find('\n') {
                             let line = line_buf[..pos].trim().to_string();
                             line_buf.drain(..=pos);
                             if let Some(data_str) = line.strip_prefix("data:") {
@@ -194,6 +222,8 @@ fn build_sse_stream_response_with_usage(
                 latency_ms,
                 status_u16,
                 failover_triggered,
+                res_tokens,
+                res_cost_usd,
             );
             (r_usage, state.api_keys.get(&key_id).cloned())
         };
@@ -290,7 +320,14 @@ async fn chat_completions_proxy(
         needs_vision: payload_str.contains("image_url") || payload_str.contains(r#""type":"image""#),
         needs_tools: payload.get("tools").is_some() || payload.get("functions").is_some(),
         estimated_tokens: RouterState::estimate_prompt_tokens(&payload_str, 0),
-        max_output_tokens: payload.get("max_tokens").and_then(|v| v.as_i64()).unwrap_or(0),
+        // Some providers (e.g. Cerebras) use max_completion_tokens instead of
+        // max_tokens; read both so the guard's output projection is realistic.
+        max_output_tokens: payload
+            .get("max_tokens")
+            .or_else(|| payload.get("max_completion_tokens"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        is_embedding: false,
     };
 
     let started_at = Instant::now();
@@ -311,10 +348,13 @@ async fn chat_completions_proxy(
 
     if !keyed_candidates.is_empty() {
         let mut failover_triggered = false;
-        for (item, key_cfg, provider) in keyed_candidates {
+        for (cand_idx, (item, key_cfg, provider)) in keyed_candidates.iter().enumerate() {
+            // Reservation amounts claimed by select_keyed_candidates for this key.
+            let (res_tokens, res_cost) = RouterState::request_projection(key_cfg, &req_info);
             let Ok(api_key) = ctx.secrets.get_secret(&key_cfg.keychain_ref) else {
                 last_upstream_error = Some((500, format!("تعذر قراءة سر المفتاح '{}' من خزنة النظام", key_cfg.key_name)));
                 failover_triggered = true;
+                ctx.router_state.write().await.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
                 continue;
             };
 
@@ -327,6 +367,7 @@ async fn chat_completions_proxy(
                 Err(msg) => {
                     last_upstream_error = Some((400, msg));
                     failover_triggered = true;
+                    ctx.router_state.write().await.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
                     continue;
                 }
             };
@@ -346,6 +387,15 @@ async fn chat_completions_proxy(
                     let latency_ms = started_at.elapsed().as_millis() as i64;
 
                     if is_stream {
+                        // Settle the in-flight reservations of the candidates that
+                        // were never tried (failover chain below this one).
+                        {
+                            let mut state = ctx.router_state.write().await;
+                            for later in keyed_candidates.iter().skip(cand_idx + 1) {
+                                let (t, c) = RouterState::request_projection(&later.1, &req_info);
+                                state.release_key_reservation(&later.1.id, t, c);
+                            }
+                        }
                         return build_sse_stream_response_with_usage(
                             r,
                             ctx.clone(),
@@ -357,6 +407,8 @@ async fn chat_completions_proxy(
                             latency_ms,
                             status_u16,
                             failover_triggered,
+                            res_tokens,
+                            res_cost,
                         );
                     }
 
@@ -374,7 +426,13 @@ async fn chat_completions_proxy(
                             latency_ms,
                             status_u16,
                             failover_triggered,
+                            res_tokens,
+                            res_cost,
                         );
+                        for later in keyed_candidates.iter().skip(cand_idx + 1) {
+                            let (t, c) = RouterState::request_projection(&later.1, &req_info);
+                            state.release_key_reservation(&later.1.id, t, c);
+                        }
                         (r_usage, state.api_keys.get(&key_cfg.id).cloned())
                     };
                     let pool_guard = ctx.db_pool.read().await;
@@ -402,6 +460,8 @@ async fn chat_completions_proxy(
 
                     let updated_err_key = {
                         let mut state = ctx.router_state.write().await;
+                        // This attempt failed: settle its in-flight reservation.
+                        state.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
                         if let Some(k) = state.api_keys.get_mut(&key_cfg.id) {
                             if code == 429 {
                                 if err_low.contains("day") || err_low.contains("quota") || err_low.contains("rpd") {
@@ -434,7 +494,16 @@ async fn chat_completions_proxy(
                         continue;
                     }
 
-                    // 400 client error: return directly without penalizing the key
+                    // 400 client error: return directly without penalizing the key.
+                    // Settle this attempt's reservation plus the untried candidates'.
+                    {
+                        let mut state = ctx.router_state.write().await;
+                        state.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+                        for later in keyed_candidates.iter().skip(cand_idx + 1) {
+                            let (t, c) = RouterState::request_projection(&later.1, &req_info);
+                            state.release_key_reservation(&later.1.id, t, c);
+                        }
+                    }
                     return (
                         StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
                         [("content-type", "application/json")],
@@ -446,6 +515,7 @@ async fn chat_completions_proxy(
                     last_upstream_error = Some((504, format!("انتهت مهلة الاتصال أو تعذر الوصول إلى {}: {}", provider.name, e)));
                     failover_triggered = true;
                     let mut state = ctx.router_state.write().await;
+                    state.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
                     if let Some(k) = state.api_keys.get_mut(&key_cfg.id) {
                         k.status = BucketStatus::SoftCooldown;
                         k.cooldown_until_utc = Some((Utc::now() + Duration::seconds(30)).to_rfc3339());
@@ -600,6 +670,7 @@ async fn embeddings_proxy(
         needs_tools: false,
         estimated_tokens: RouterState::estimate_prompt_tokens(&payload_str, 0),
         max_output_tokens: 0,
+        is_embedding: true,
     };
     let started_at = Instant::now();
     let client_app_id = extract_app_id(&headers);
@@ -617,9 +688,12 @@ async fn embeddings_proxy(
     let mut last_error: Option<(u16, String)> = None;
     let mut failover_triggered = false;
 
-    for (item, key_cfg, provider) in keyed_candidates {
+    for (cand_idx, (item, key_cfg, provider)) in keyed_candidates.iter().enumerate() {
+        // Reservation amounts claimed by select_keyed_candidates for this key.
+        let (res_tokens, res_cost) = RouterState::request_projection(key_cfg, &req_info);
         let Ok(api_key) = ctx.secrets.get_secret(&key_cfg.keychain_ref) else {
             failover_triggered = true;
+            ctx.router_state.write().await.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
             continue;
         };
         let (chat_ep, resolved_token) = match resolve_provider_endpoint_and_key(&provider.base_url, &api_key) {
@@ -627,6 +701,7 @@ async fn embeddings_proxy(
             Err(msg) => {
                 last_error = Some((400, msg));
                 failover_triggered = true;
+                ctx.router_state.write().await.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
                 continue;
             }
         };
@@ -659,7 +734,13 @@ async fn embeddings_proxy(
                         latency_ms,
                         status_u16,
                         failover_triggered,
+                        res_tokens,
+                        res_cost,
                     );
+                    for later in keyed_candidates.iter().skip(cand_idx + 1) {
+                        let (t, c) = RouterState::request_projection(&later.1, &req_info);
+                        state.release_key_reservation(&later.1.id, t, c);
+                    }
                     (r_usage, state.api_keys.get(&key_cfg.id).cloned())
                 };
                 let pool_guard = ctx.db_pool.read().await;
@@ -683,10 +764,12 @@ async fn embeddings_proxy(
                 let body = r.text().await.unwrap_or_default();
                 last_error = Some((code, body));
                 failover_triggered = true;
+                ctx.router_state.write().await.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
             }
             Err(e) => {
                 last_error = Some((504, format!("تعذر الاتصال بمزوّد التضمين {}: {}", provider.name, e)));
                 failover_triggered = true;
+                ctx.router_state.write().await.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
             }
         }
     }

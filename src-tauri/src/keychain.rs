@@ -91,6 +91,28 @@ impl SecretStore {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600));
         }
+        #[cfg(windows)]
+        {
+            // Harden the vault passphrase file: strip inherited ACEs and grant access
+            // only to the current user (best-effort; OS keyring remains the primary store).
+            if let Ok(user) = std::env::var("USERNAME") {
+                if !user.is_empty() {
+                    let granted = std::process::Command::new("icacls")
+                        .arg(&key_file)
+                        .arg("/grant:r")
+                        .arg(format!("{user}:F"))
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false);
+                    if granted {
+                        let _ = std::process::Command::new("icacls")
+                            .arg(&key_file)
+                            .arg("/inheritance:r")
+                            .output();
+                    }
+                }
+            }
+        }
         Ok(generated)
     }
 

@@ -856,6 +856,15 @@ mod tests {
     #[tokio::test]
     async fn sqlite_usage_ledger_and_prune() {
         let (pool, db_path) = setup_temp_db().await;
+        // usage_ledger enforces FKs to providers/api_keys/connected_apps:
+        // create the referenced rows before inserting a ledger record.
+        upsert_provider(&pool, &sample_provider()).await.expect("upsert_provider");
+        let key = sample_free_key("k-1", "p-groq-test");
+        upsert_api_key(&pool, &key).await.expect("upsert_api_key");
+        sqlx::query("INSERT INTO connected_apps (id, app_name) VALUES ('cursor', 'Cursor')")
+            .execute(&pool)
+            .await
+            .expect("insert connected_app");
         let rec = UsageRecord {
             profile_slug: "free-daily".into(),
             app_id: Some("cursor".into()),
@@ -919,6 +928,12 @@ mod tests {
         assert_eq!(loaded_keys[0].used_requests_today, 88);
         assert_eq!(loaded_keys[0].used_tokens_today, 123456);
         assert_eq!(loaded_keys[0].status, BucketStatus::SoftCooldown);
+
+        // usage_ledger.app_id references connected_apps: create the app row first.
+        sqlx::query("INSERT INTO connected_apps (id, app_name) VALUES ('cursor', 'Cursor')")
+            .execute(&pool)
+            .await
+            .expect("insert connected_app");
 
         let rec = UsageRecord {
             profile_slug: "free-daily".into(),

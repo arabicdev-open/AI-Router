@@ -1,0 +1,14 @@
+# Build artifacts
+src-tauri/target/
+node_modules/
+dist/
+
+# Tauri generated schemas
+src-tauri/gen/schemas/
+
+# Security review run files
+.sunfire/
+
+# OS junk
+.DS_Store
+Thumbs.db

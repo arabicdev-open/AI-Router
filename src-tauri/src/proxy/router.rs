@@ -7,6 +7,18 @@ use chrono_tz::Tz;
 use std::collections::HashMap;
 use std::str::FromStr;
 
+/// In-flight reservation for a key: what a selected-but-not-yet-completed request
+/// has already claimed from the daily/RPD/TPD/budget quotas. Reservations are made
+/// atomically with the guard check (select_keyed_candidates) and settled when the
+/// request completes (record_usage_and_cost) or fails (release_key_reservation),
+/// so concurrent requests cannot slip past the quota guard (CWE-362).
+#[derive(Debug, Default, Clone)]
+pub struct KeyReservation {
+    pub requests: i64,
+    pub tokens: i64,
+    pub cost_usd: f64,
+}
+
 #[derive(Debug, Default)]
 pub struct RouterState {
     // V2 Multi-Key & Billing State
@@ -19,6 +31,8 @@ pub struct RouterState {
     pub profiles_by_slug: HashMap<String, RoutingProfile>,
     /// Rolling 60-second request/token history per key_id for RPM & TPM enforcement
     pub rpm_window: HashMap<String, Vec<(DateTime<Utc>, i64)>>,
+    /// Outstanding in-flight quota reservations per key_id
+    pub reservations: HashMap<String, KeyReservation>,
 }
 
 #[derive(Debug, Default)]
@@ -27,6 +41,9 @@ pub struct IncomingRequirements {
     pub needs_tools: bool,
     pub estimated_tokens: i64,
     pub max_output_tokens: i64,
+    /// Embeddings produce no completion tokens: their output projection floors at 0
+    /// instead of the conservative 512-token chat default.
+    pub is_embedding: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,24 +117,78 @@ impl RouterState {
         }
     }
 
+    /// Conservative output-token projection: the client often omits max_tokens, in
+    /// which case providers default to large completions, so chat requests floor at
+    /// 512 tokens (embeddings at 0 — they produce no completion tokens).
+    pub fn projected_output_tokens(req: &IncomingRequirements) -> i64 {
+        if req.is_embedding {
+            0
+        } else {
+            req.max_output_tokens.max(512)
+        }
+    }
+
+    /// Conservative footprint (tokens, USD cost) a request will consume, used both
+    /// by the guard projection and the in-flight reservation so both stay in sync.
+    pub fn request_projection(key: &ApiKeyConfig, req: &IncomingRequirements) -> (i64, f64) {
+        let out_tokens = Self::projected_output_tokens(req);
+        let tokens = req.estimated_tokens + out_tokens;
+        let cost_usd = if key.billing_tag == BillingTag::Paid {
+            (req.estimated_tokens as f64 / 1_000_000.0) * key.input_price_per_1m_usd
+                + (out_tokens as f64 / 1_000_000.0) * key.output_price_per_1m_usd
+        } else {
+            0.0
+        };
+        (tokens, cost_usd)
+    }
+
+    /// Atomically claim a request slot against this key's quotas (call while holding
+    /// the same write lock as the guard evaluation).
+    pub fn reserve_key(&mut self, key_id: &str, tokens: i64, cost_usd: f64) {
+        let res = self.reservations.entry(key_id.to_string()).or_default();
+        res.requests += 1;
+        res.tokens += tokens;
+        res.cost_usd += cost_usd;
+        // Also count the request in the rolling RPM/TPM window immediately so a
+        // concurrent burst cannot exceed the per-minute limits either.
+        let now_ts = Utc::now();
+        let cutoff = now_ts - Duration::seconds(60);
+        let win = self.rpm_window.entry(key_id.to_string()).or_default();
+        win.retain(|(ts, _)| *ts >= cutoff);
+        win.push((now_ts, tokens));
+    }
+
+    /// Settle/release an in-flight reservation (exact amounts, clamped at zero).
+    pub fn release_key_reservation(&mut self, key_id: &str, tokens: i64, cost_usd: f64) {
+        if let Some(res) = self.reservations.get_mut(key_id) {
+            res.requests = (res.requests - 1).max(0);
+            res.tokens = (res.tokens - tokens).max(0);
+            res.cost_usd = (res.cost_usd - cost_usd).max(0.0);
+        }
+    }
+
     /// Pre-flight guard enforcing:
     /// 1) Free Keys: Strict $0.00 Zero-Charge Guard (hard-stops before free quota is exceeded,
     ///    using safety margin e.g. 95% on card-required providers so 0 cents are ever charged).
     /// 2) Paid Keys: Custom user daily/monthly USD budgets and TPM/RPD limits.
+    /// In-flight reservations (reserved) are folded into every projection so concurrent
+    /// requests cannot collectively exceed a limit.
     pub fn evaluate_key_guard(
         key: &ApiKeyConfig,
         provider: &ProviderDef,
         req: &IncomingRequirements,
     ) -> KeyGuardDecision {
-        Self::evaluate_key_guard_with_window(key, provider, req, 0, 0)
+        Self::evaluate_key_guard_with_window(key, provider, req, 0, 0, &KeyReservation::default())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn evaluate_key_guard_with_window(
         key: &ApiKeyConfig,
         provider: &ProviderDef,
         req: &IncomingRequirements,
         recent_rpm: i64,
         recent_tpm: i64,
+        reserved: &KeyReservation,
     ) -> KeyGuardDecision {
         if !key.is_enabled || !provider.is_enabled {
             return KeyGuardDecision::BlockAndFailover("المفتاح أو المزود معطّل".into());
@@ -172,7 +243,8 @@ impl RouterState {
 
         if let Some(rpd) = key.rpd_limit {
             let effective_rpd = ((rpd as f64) * safety_factor).floor().max(1.0) as i64;
-            if key.used_requests_today + 1 > effective_rpd {
+            let projected_req = key.used_requests_today + reserved.requests + 1;
+            if projected_req > effective_rpd {
                 return KeyGuardDecision::BlockAndFailover(
                     "بلوغ سقف الطلبات اليومي الآمن ($0.00 Guard)".into(),
                 );
@@ -181,7 +253,10 @@ impl RouterState {
 
         if let Some(tpd) = key.tpd_limit {
             let effective_tpd = ((tpd as f64) * safety_factor).floor().max(1.0) as i64;
-            let projected = key.used_tokens_today + req.estimated_tokens + req.max_output_tokens;
+            let projected = key.used_tokens_today
+                + reserved.tokens
+                + req.estimated_tokens
+                + Self::projected_output_tokens(req);
             if projected > effective_tpd {
                 return KeyGuardDecision::BlockAndFailover(
                     "بلوغ سقف التوكنات اليومي الآمن ($0.00 Guard)".into(),
@@ -192,13 +267,13 @@ impl RouterState {
         if key.billing_tag == BillingTag::Paid {
             let est_in_cost = (req.estimated_tokens as f64 / 1_000_000.0) * key.input_price_per_1m_usd;
             let est_out_cost =
-                (req.max_output_tokens.max(512) as f64 / 1_000_000.0) * key.output_price_per_1m_usd;
+                (Self::projected_output_tokens(req) as f64 / 1_000_000.0) * key.output_price_per_1m_usd;
             let est_total = est_in_cost + est_out_cost;
 
             let daily_breach = key.daily_budget_usd > 0.0
-                && (key.spent_today_usd + est_total) > key.daily_budget_usd;
+                && (key.spent_today_usd + reserved.cost_usd + est_total) > key.daily_budget_usd;
             let monthly_breach = key.monthly_budget_usd > 0.0
-                && (key.spent_month_usd + est_total) > key.monthly_budget_usd;
+                && (key.spent_month_usd + reserved.cost_usd + est_total) > key.monthly_budget_usd;
 
             if daily_breach || monthly_breach {
                 let reason = if monthly_breach {
@@ -274,8 +349,25 @@ impl RouterState {
                 (0, 0)
             };
 
-            match Self::evaluate_key_guard_with_window(&key, &provider, req, recent_rpm, recent_tpm) {
+            let reserved_snapshot = self
+                .reservations
+                .get(&item.key_id)
+                .cloned()
+                .unwrap_or_default();
+
+            match Self::evaluate_key_guard_with_window(
+                &key,
+                &provider,
+                req,
+                recent_rpm,
+                recent_tpm,
+                &reserved_snapshot,
+            ) {
                 KeyGuardDecision::Allow | KeyGuardDecision::AllowWithWarning(_) => {
+                    // Atomically (same write lock as the guard) reserve this request's
+                    // footprint so concurrent requests see it in every projection.
+                    let (res_tokens, res_cost) = Self::request_projection(&key, req);
+                    self.reserve_key(&item.key_id, res_tokens, res_cost);
                     last_provider_id = Some(item.provider_id.clone());
                     seen_providers.insert(item.provider_id.clone());
                     results.push((item.clone(), key, provider));
@@ -288,6 +380,9 @@ impl RouterState {
     }
 
     /// Record completed request usage, computing $0.00 for Free keys and exact USD cost for Paid keys.
+    /// `res_tokens`/`res_cost_usd` must be the reservation amounts claimed at selection time
+    /// (RouterState::request_projection) so the in-flight reservation settles exactly.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_usage_and_cost(
         &mut self,
         profile_slug: &str,
@@ -299,14 +394,14 @@ impl RouterState {
         latency_ms: i64,
         http_status: u16,
         failover_triggered: bool,
+        res_tokens: i64,
+        res_cost_usd: f64,
     ) -> Option<UsageRecord> {
         let key = self.api_keys.get_mut(key_id)?;
         key.enforce_invariants();
 
         key.used_requests_today += 1;
         key.used_tokens_today += prompt_tokens + completion_tokens;
-        let now_ts = Utc::now();
-        let cutoff = now_ts - Duration::seconds(60);
 
         let (computed_cost_usd, estimated_saved_usd) = if key.billing_tag == BillingTag::Free {
             // Reference blended market rate (~$1.50 / 1M tokens) to estimate user savings on Free tier
@@ -320,8 +415,6 @@ impl RouterState {
             (cost, 0.0)
         };
 
-        let key_id_owned = key.id.clone();
-        let total_toks = prompt_tokens + completion_tokens;
         let rec = UsageRecord {
             profile_slug: profile_slug.to_string(),
             app_id,
@@ -337,9 +430,9 @@ impl RouterState {
             http_status,
             failover_triggered,
         };
-        let win = self.rpm_window.entry(key_id_owned).or_default();
-        win.retain(|(ts, _)| *ts >= cutoff);
-        win.push((now_ts, total_toks));
+        // Settle the selection-time reservation: actual usage is now committed.
+        // (The request was already counted in rpm_window at reservation time.)
+        self.release_key_reservation(key_id, res_tokens, res_cost_usd);
         Some(rec)
     }
 
@@ -636,11 +729,11 @@ mod tests {
             last_reset_date: None, last_reset_month: None, is_enabled: true,
         });
 
-        let rec_free = state.record_usage_and_cost("s", None, "k-free", "m", 1000, 1000, 200, 200, false).unwrap();
+        let rec_free = state.record_usage_and_cost("s", None, "k-free", "m", 1000, 1000, 200, 200, false, 0, 0.0).unwrap();
         assert_eq!(rec_free.computed_cost_usd, 0.0);
         assert!(rec_free.estimated_saved_usd > 0.0);
 
-        let rec_paid = state.record_usage_and_cost("s", None, "k-paid", "m", 500_000, 250_000, 300, 200, false).unwrap();
+        let rec_paid = state.record_usage_and_cost("s", None, "k-paid", "m", 500_000, 250_000, 300, 200, false, 0, 0.0).unwrap();
         // 0.5M * $2 + 0.25M * $8 = $1.0 + $2.0 = $3.0
         assert!((rec_paid.computed_cost_usd - 3.0).abs() < 1e-6);
         assert!((state.api_keys["k-paid"].spent_today_usd - 3.0).abs() < 1e-6);
@@ -667,6 +760,60 @@ mod tests {
         assert_eq!(k.status, BucketStatus::Healthy);
         assert_eq!(k.used_requests_today, 0);
         assert_eq!(k.used_tokens_today, 0);
+    }
+
+    #[test]
+    fn in_flight_reservations_block_concurrent_burst_past_rpd_limit() {
+        let mut state = RouterState::default();
+        let now_str = Utc::now().format("%Y-%m-%d").to_string();
+        state.providers.insert("p-x".into(), ProviderDef {
+            id: "p-x".into(), name: "X".into(), category: "llm".into(),
+            billing_mode: BillingTag::Free, req_type: RequirementType::NoCard,
+            req_details: "".into(), safe_procedure: "".into(), traps: vec![],
+            multi_key_policy: MultiKeyPolicy::Allowed, multi_key_note: "".into(),
+            base_url: "https://x".into(), reset_timezone: "UTC".into(),
+            trains_on_free_data: false, is_enabled: true,
+        });
+        state.api_keys.insert("k-x".into(), ApiKeyConfig {
+            id: "k-x".into(), provider_id: "p-x".into(), key_name: "X Key".into(),
+            billing_tag: BillingTag::Free, keychain_ref: "r".into(), secret_masked: "".into(),
+            zero_charge_guard: true, zero_charge_hard_stop_pct: 1.0,
+            rpm_limit: None, rpd_limit: Some(2), tpm_limit: None, tpd_limit: None,
+            monthly_budget_usd: 0.0, daily_budget_usd: 0.0,
+            input_price_per_1m_usd: 0.0, output_price_per_1m_usd: 0.0,
+            cap_action: CapAction::StopAndFailover, status: BucketStatus::Healthy,
+            cooldown_until_utc: None, used_requests_today: 0, used_tokens_today: 0,
+            spent_today_usd: 0.0, spent_month_usd: 0.0,
+            last_reset_date: Some(now_str.clone()), last_reset_month: None, is_enabled: true,
+        });
+        state.profiles_by_slug.insert("race".into(), RoutingProfile {
+            id: "l-race".into(), slug: "race".into(), title: "Race".into(),
+            filter_tags: vec![], min_context_window: 0, enforce_filter_mode: "off".into(),
+            no_consecutive_prov: false, strict_unique_prov: false, no_training_only: false,
+            ttft_timeout_ms: 10000, ordered_model_ids: vec![],
+            ordered_key_items: vec![
+                ProfileKeyItem { id: "r1".into(), provider_id: "p-x".into(), key_id: "k-x".into(), remote_model_id: "m".into(), display_name: "M".into(), capabilities: ModelCapabilities::default(), context_window: 32000, is_enabled: true },
+            ],
+        });
+
+        // Two selections fill the RPD=2 quota; before the fix, a third concurrent
+        // selection (no usage recorded yet) would also pass the guard.
+        assert_eq!(state.select_keyed_candidates("race", &IncomingRequirements::default()).len(), 1);
+        assert_eq!(state.select_keyed_candidates("race", &IncomingRequirements::default()).len(), 1);
+        // Third in-flight request must now be blocked by the outstanding reservations.
+        assert!(state.select_keyed_candidates("race", &IncomingRequirements::default()).is_empty());
+
+        // Settling a reservation (request completed) frees the slot again.
+        state.release_key_reservation("k-x", 0, 0.0);
+        assert_eq!(state.select_keyed_candidates("race", &IncomingRequirements::default()).len(), 1);
+
+        // record_usage_and_cost settles the reservation too, so counters stay exact.
+        state.record_usage_and_cost("race", None, "k-x", "m", 100, 50, 40, 200, false, 0, 0.0).unwrap();
+        let key = &state.api_keys["k-x"];
+        assert_eq!(key.used_requests_today, 1);
+        assert_eq!(key.used_tokens_today, 150);
+        // Two selections are still in flight (never settled), one was settled by record.
+        assert_eq!(state.reservations["k-x"].requests, 1);
     }
 
     #[test]
@@ -699,13 +846,13 @@ mod tests {
         key.zero_charge_guard = true;
         // 2 requests already in window hits rpm_limit=2
         assert!(matches!(
-            RouterState::evaluate_key_guard_with_window(&key, &prov, &IncomingRequirements::default(), 2, 100),
+            RouterState::evaluate_key_guard_with_window(&key, &prov, &IncomingRequirements::default(), 2, 100, &KeyReservation::default()),
             KeyGuardDecision::BlockAndFailover(_)
         ));
         // 900 tokens + 200 incoming exceeds tpm_limit=1000
         let big_req = IncomingRequirements { estimated_tokens: 200, ..Default::default() };
         assert!(matches!(
-            RouterState::evaluate_key_guard_with_window(&key, &prov, &big_req, 1, 900),
+            RouterState::evaluate_key_guard_with_window(&key, &prov, &big_req, 1, 900, &KeyReservation::default()),
             KeyGuardDecision::BlockAndFailover(_)
         ));
     }
