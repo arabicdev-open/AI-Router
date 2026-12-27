@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use crate::models::{
     ApiKeyConfig, BackupPayloadV3, BillingTag, BucketStatus, CapAction, ModelCapabilities,
-    MultiKeyPolicy, ProfileKeyItem, ProviderDef, RequirementType, RoutingProfile, UsageRecord,
+    ModelAlias, MultiKeyPolicy, ProfileKeyItem, ProviderDef, RequirementType, RoutingProfile,
+    UsageRecord,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
@@ -31,6 +32,9 @@ pub async fn init_db(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
 
     let m003 = include_str!("../migrations/003_per_model_quotas.sql");
     sqlx::raw_sql(m003).execute(&pool).await?;
+
+    let m004 = include_str!("../migrations/004_model_aliases.sql");
+    sqlx::raw_sql(m004).execute(&pool).await?;
 
     Ok(pool)
 }
@@ -721,6 +725,49 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Model aliases (alias -> routing list slug)
+// ---------------------------------------------------------------------------
+
+pub async fn upsert_model_alias(
+    pool: &SqlitePool,
+    alias: &str,
+    target_slug: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        INSERT INTO model_aliases (alias, target_slug) VALUES (?1, ?2)
+        ON CONFLICT(alias) DO UPDATE SET target_slug = excluded.target_slug
+        "#,
+    )
+    .bind(alias)
+    .bind(target_slug)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_model_alias(pool: &SqlitePool, alias: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM model_aliases WHERE alias = ?1")
+        .bind(alias)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn load_model_aliases(pool: &SqlitePool) -> Result<Vec<ModelAlias>, sqlx::Error> {
+    let rows = sqlx::query("SELECT alias, target_slug FROM model_aliases ORDER BY alias ASC")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|r| ModelAlias {
+            alias: r.try_get("alias").unwrap_or_default(),
+            target_slug: r.try_get("target_slug").unwrap_or_default(),
+        })
+        .collect())
+}
+
 /// Persist live quota/spend counters & cooldown status for a key back to SQLite so restarts never reset limits
 pub async fn persist_key_usage_counters(
     pool: &SqlitePool,
@@ -1132,6 +1179,32 @@ mod tests {
             .await
             .expect("count usage_ledger");
         assert_eq!(count, 1);
+
+        pool.close().await;
+        cleanup_temp_db(&db_path);
+    }
+
+    #[tokio::test]
+    async fn model_aliases_upsert_load_delete() {
+        let (pool, db_path) = setup_temp_db().await;
+        upsert_model_alias(&pool, "gpt-4o", "coding").await.expect("upsert alias");
+        upsert_model_alias(&pool, "fast", "general").await.expect("upsert alias 2");
+        // Upserting the same alias retargets it.
+        upsert_model_alias(&pool, "fast", "coding").await.expect("retarget alias");
+
+        let loaded = load_model_aliases(&pool).await.expect("load aliases");
+        assert_eq!(loaded.len(), 2);
+        let map: HashMap<String, String> = loaded
+            .into_iter()
+            .map(|a| (a.alias, a.target_slug))
+            .collect();
+        assert_eq!(map.get("gpt-4o").map(String::as_str), Some("coding"));
+        assert_eq!(map.get("fast").map(String::as_str), Some("coding"), "retarget must persist");
+
+        delete_model_alias(&pool, "gpt-4o").await.expect("delete alias");
+        let after = load_model_aliases(&pool).await.expect("reload aliases");
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].alias, "fast");
 
         pool.close().await;
         cleanup_temp_db(&db_path);

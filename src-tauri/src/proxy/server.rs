@@ -108,11 +108,14 @@ async fn list_virtual_models(
             .into_response();
     }
     let state = ctx.router_state.read().await;
-    let data: Vec<Value> = state
+    let mut data: Vec<Value> = state
         .profiles_by_slug
         .values()
         .map(|p| json!({ "id": p.slug, "object": "model", "owned_by": "local-ai-quota-router" }))
         .collect();
+    for alias in state.model_aliases.keys() {
+        data.push(json!({ "id": alias, "object": "model", "owned_by": "local-ai-quota-router" }));
+    }
     Json(json!({ "object": "list", "data": data })).into_response()
 }
 
@@ -317,14 +320,21 @@ async fn chat_completions_proxy(
     let client_app_id = extract_app_id(&headers);
 
     // Primary V2 Multi-Key Routing Path (supports duplicate models across multiple keys & $0.00 Guard)
-    let (keyed_candidates, request_timeout_ms) = {
+    let (profile_slug, keyed_candidates, request_timeout_ms) = {
         let mut state = ctx.router_state.write().await;
+        // Resolve model aliases: an alias routes through its target list.
+        let resolved_slug = state
+            .model_aliases
+            .get(&profile_slug)
+            .cloned()
+            .unwrap_or_else(|| profile_slug.clone());
         let timeout_ms = state
             .profiles_by_slug
-            .get(&profile_slug)
+            .get(&resolved_slug)
             .map(|p| p.ttft_timeout_ms.clamp(3_000, 120_000))
             .unwrap_or(15_000);
-        (state.select_keyed_candidates(&profile_slug, &req_info), timeout_ms)
+        let cands = state.select_keyed_candidates(&resolved_slug, &req_info);
+        (resolved_slug, cands, timeout_ms)
     };
 
     let mut last_upstream_error: Option<(u16, String)> = None;
@@ -730,14 +740,20 @@ async fn embeddings_proxy(
     let started_at = Instant::now();
     let client_app_id = extract_app_id(&headers);
 
-    let (keyed_candidates, request_timeout_ms) = {
+    let (profile_slug, keyed_candidates, request_timeout_ms) = {
         let mut state = ctx.router_state.write().await;
+        let resolved_slug = state
+            .model_aliases
+            .get(&profile_slug)
+            .cloned()
+            .unwrap_or_else(|| profile_slug.clone());
         let timeout_ms = state
             .profiles_by_slug
-            .get(&profile_slug)
+            .get(&resolved_slug)
             .map(|p| p.ttft_timeout_ms.clamp(3_000, 120_000))
             .unwrap_or(15_000);
-        (state.select_keyed_candidates(&profile_slug, &req_info), timeout_ms)
+        let cands = state.select_keyed_candidates(&resolved_slug, &req_info);
+        (resolved_slug, cands, timeout_ms)
     };
 
     let mut last_error: Option<(u16, String)> = None;

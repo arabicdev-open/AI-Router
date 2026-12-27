@@ -264,6 +264,14 @@ pub struct RoutingProfile {
     pub ordered_key_items: Vec<ProfileKeyItem>,
 }
 
+/// A model alias: apps may call the proxy with `alias` as the model name and
+/// get routed through the list identified by `target_slug` (full failover).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelAlias {
+    pub alias: String,
+    pub target_slug: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageRecord {
     pub profile_slug: String,

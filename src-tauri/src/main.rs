@@ -97,6 +97,12 @@ fn main() {
                         st.profiles_by_slug.insert(prof.slug.clone(), prof);
                     }
                 }
+                if let Ok(aliases) = db::load_model_aliases(&pool).await {
+                    let mut st = state_clone.write().await;
+                    for a in aliases {
+                        st.model_aliases.insert(a.alias, a.target_slug);
+                    }
+                }
 
                 let prune_pool = pool.clone();
                 {
@@ -196,7 +202,10 @@ fn main() {
             commands::set_autostart_enabled,
             commands::get_usage_analytics,
             commands::query_ledger,
-            commands::export_ledger_csv
+            commands::export_ledger_csv,
+            commands::upsert_model_alias,
+            commands::delete_model_alias,
+            commands::decrypt_backup
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { .. } = event {

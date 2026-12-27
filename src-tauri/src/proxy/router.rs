@@ -29,6 +29,8 @@ pub struct RouterState {
     pub buckets: HashMap<String, QuotaBucket>,
     pub models: HashMap<String, ModelEntry>,
     pub profiles_by_slug: HashMap<String, RoutingProfile>,
+    /// Model aliases (alias -> target profile slug) resolved before routing.
+    pub model_aliases: HashMap<String, String>,
     /// Rolling 60-second request/token history per key_id for RPM & TPM enforcement
     pub rpm_window: HashMap<String, Vec<(DateTime<Utc>, i64)>>,
     /// Outstanding in-flight quota reservations per key_id

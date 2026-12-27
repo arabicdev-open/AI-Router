@@ -169,6 +169,10 @@
         { id: 'list-design', name: 'التصميم والوسائط والصوت', slug: 'design', desc: 'لتطبيقات التصميم وإنتاج المحتوى مثل ComfyUI وOpenDesign — صور ورؤية وصوتيات.', requiredCaps: ['image'], privacyOnly: false, noConsecutiveProvider: false, activeIndex: 0, failovers: 2, items: [{ uid: 'di-1', providerId: 'p-cloudflare', keyId: 'k-cf-2', modelId: 'flux-2-dev-cf' }, { uid: 'di-2', providerId: 'p-google', keyId: 'k-gemini-1', modelId: 'gemini-3.8-flash' }, { uid: 'di-3', providerId: 'p-deepgram', keyId: 'k-deepgram-1', modelId: 'deepgram-nova-3' }] }
       ],
       selectedListId: 'list-coding',
+      aliases: [
+        { alias: 'gpt-4o', targetSlug: 'coding' },
+        { alias: 'claude-sonnet', targetSlug: 'general' }
+      ],
       connectedApps: [
         { id: 'app-opencode', name: 'OpenCode', listSlug: 'coding', requests: 312, tokens: 740000, paidUsd: 2.85, savedUsd: 6.40 },
         { id: 'app-claude', name: 'Claude Code', listSlug: 'coding', requests: 168, tokens: 485000, paidUsd: 1.33, savedUsd: 4.10 },
@@ -205,6 +209,7 @@
         if (saved && Array.isArray(saved.providers) && saved.providers.length) state.providers = saved.providers;
         if (saved && Array.isArray(saved.keys)) state.keys = saved.keys;
         if (saved && Array.isArray(saved.lists)) state.lists = saved.lists;
+        if (saved && Array.isArray(saved.aliases)) state.aliases = saved.aliases;
         if (saved && saved.selectedListId) state.selectedListId = saved.selectedListId;
       } catch (e) {}
     })();
@@ -214,6 +219,7 @@
           providers: state.providers,
           keys: state.keys,
           lists: state.lists,
+          aliases: state.aliases,
           selectedListId: state.selectedListId
         }));
       } catch (e) {}
@@ -646,6 +652,19 @@
         `;
       }
 
+      const aliasesHtml = state.aliases.length ? `
+        <div class="table-wrap"><table><thead><tr><th>الاسم المستعار</th><th>يحيل إلى القائمة</th><th></th></tr></thead><tbody>
+          ${state.aliases.map(a => {
+            const target = state.lists.find(l => l.slug === a.targetSlug);
+            return `<tr>
+              <td><span class="badge badge-accent mono">${escapeHtml(a.alias)}</span></td>
+              <td>${target ? `${escapeHtml(target.name)} <span class="text-muted mono">/${escapeHtml(a.targetSlug)}</span>` : `<span class="text-muted">/${escapeHtml(a.targetSlug)} (محذوفة)</span>`}</td>
+              <td style="text-align:left;"><button class="btn btn-sm btn-ghost" data-action="delete-alias" data-alias="${escapeHtml(a.alias)}"><i data-lucide="trash-2" width="13" height="13"></i> حذف</button></td>
+            </tr>`;
+          }).join('')}
+        </tbody></table></div>
+      ` : `<div class="text-muted text-sm" style="padding:8px 2px;">لا توجد أسماء مستعارة بعد — أنشئ واحداً ليستدعي تطبيقك البروكسي به ويوجَّه عبر قائمة كاملة.</div>`;
+
       el.innerHTML = `
         <div class="page-head">
           <div>
@@ -657,6 +676,16 @@
         <div class="lists-split">
           <div class="stack-sm">${sidebarHtml}</div>
           <div>${detailHtml}</div>
+        </div>
+        <div class="surface stack-sm" style="margin-top:18px;">
+          <div class="flex-between" style="flex-wrap:wrap;gap:10px;">
+            <div>
+              <div class="font-bold text-sm">الأسماء المستعارة للنماذج</div>
+              <div class="text-xs text-muted">اربط اسماً ثابتاً (مثل gpt-4o) بقائمة كاملة — يستقبل البروكسي الطلب بهذا الاسم ويمرره عبر قائمتك مع الفيلوفير والحمايات.</div>
+            </div>
+            <button class="btn btn-sm btn-primary" data-action="open-alias-modal"><i data-lucide="plus" width="13" height="13"></i> اسم مستعار جديد</button>
+          </div>
+          ${aliasesHtml}
         </div>
       `;
     }
@@ -1487,6 +1516,31 @@ Model:    ${escapeHtml(l.slug)}</div>
       if (!hasTauriInvoke() || !profileId) return;
       await invokeTauriSafe('delete_routing_profile', { profileId }, 'فشل حذف القائمة من SQLite');
     }
+    async function upsertModelAliasInTauri(alias, targetSlug) {
+      if (!hasTauriInvoke()) return;
+      await invokeTauriSafe('upsert_model_alias', { alias, targetSlug }, 'فشل حفظ الاسم المستعار في SQLite');
+    }
+    async function deleteModelAliasInTauri(alias) {
+      if (!hasTauriInvoke()) return;
+      await invokeTauriSafe('delete_model_alias', { alias }, 'فشل حذف الاسم المستعار من SQLite');
+    }
+
+    function openAliasModal() {
+      const options = state.lists.map(l => `<option value="${escapeHtml(l.slug)}" ${l.id === state.selectedListId ? 'selected' : ''}>${escapeHtml(l.name)} (/${escapeHtml(l.slug)})</option>`).join('');
+      openModal(`
+        <div class="modal-header"><h3 class="font-bold">اسم مستعار جديد</h3><button class="btn btn-ghost btn-icon-sm" data-action="close-modal"><i data-lucide="x" width="16" height="16"></i></button></div>
+        <div class="modal-body">
+          <div class="form-grid">
+            <div class="form-field"><label class="form-label">الاسم المستعار (ما يستدعي به التطبيق البروكسي)</label><input class="input mono" id="mAliasName" placeholder="gpt-4o" /></div>
+            <div class="form-field"><label class="form-label">القائمة الهدف</label><select class="input" id="mAliasTarget">${options}</select></div>
+          </div>
+          <p class="text-xs text-muted" style="margin-top:10px;">مثال: اضبط اسم النموذج في تطبيقك على <span class="mono">gpt-4o</span> وسيُوجَّه الطلب تلقائياً عبر القائمة المحددة مع كامل قواعد التبديل والحماية.</p>
+        </div>
+        <div class="modal-footer"><button class="btn btn-ghost" data-action="close-modal">إلغاء</button><button class="btn btn-primary" id="btnSaveAlias" data-action="save-alias">حفظ الاسم المستعار</button></div>
+      `);
+      const nameInp = document.getElementById('mAliasName');
+      if (nameInp) nameInp.focus();
+    }
 
     function fromRustKey(rk) {
       return {
@@ -1571,6 +1625,9 @@ Model:    ${escapeHtml(l.slug)}</div>
           // In real desktop mode, SQLite is the single source of truth (never show fake demo keys/lists)
           state.keys = Array.isArray(snap.keys) ? snap.keys.map(fromRustKey) : [];
           state.lists = Array.isArray(snap.profiles) ? snap.profiles.map(fromRustProfile) : [];
+          state.aliases = Array.isArray(snap.aliases)
+            ? snap.aliases.map(a => ({ alias: a.alias, targetSlug: a.target_slug }))
+            : [];
           state.selectedListId = state.lists[0]?.id || null;
           state.connectedApps = [];
         }
@@ -2421,6 +2478,14 @@ Model:    ${escapeHtml(l.slug)}</div>
                     <input type="checkbox" id="expMaskSecrets" checked />
                     <span>إخفاء رموز المفاتيح السرية عند التصدير (آمن للمشاركة)</span>
                   </label>
+                  <label class="flex-row text-xs text-sec" style="cursor:pointer;">
+                    <input type="checkbox" id="expEncrypt" />
+                    <span>تشفير الملف بكلمة مرور (AES-256-GCM — يُستخدم حتى لو كانت الرموز ظاهرة)</span>
+                  </label>
+                  <div class="form-field" id="expPasswordBox" style="display:none;margin-top:4px;">
+                    <label class="form-label">كلمة مرور التشفير (لا تُخزَّن أبداً — بدونها لا يمكن فك النسخة)</label>
+                    <input type="password" class="input" id="expPassword" placeholder="كلمة مرور قوية" autocomplete="new-password" />
+                  </div>
                 </div>
                 <div class="flex-row" style="justify-content:flex-end;margin-top:4px;">
                   <button class="btn btn-sm" id="btnCopyJson"><i data-lucide="copy" width="13" height="13"></i> نسخ JSON</button>
@@ -2434,7 +2499,7 @@ Model:    ${escapeHtml(l.slug)}</div>
                   <i data-lucide="upload-cloud" width="22" height="22" style="color:var(--accent)"></i>
                   <span class="text-sm font-bold">اختر ملف JSON من جهازك</span>
                   <span class="text-xs text-muted" id="impFileName">لم يتم اختيار ملف بعد</span>
-                  <input type="file" id="impFileInput" accept=".json,application/json" style="display:none;" />
+                  <input type="file" id="impFileInput" accept=".json,.enc,application/json" style="display:none;" />
                 </label>
                 <div class="form-field">
                   <label class="form-label">أو الصق كود JSON هنا مباشرة</label>
@@ -2446,6 +2511,10 @@ Model:    ${escapeHtml(l.slug)}</div>
                     <option value="merge">دمج ذكي مع الإعدادات الحالية (يحافظ على الموجود ويضيف الجديد)</option>
                     <option value="replace">استبدال كامل للإعدادات (يمكن التراجع عنه)</option>
                   </select>
+                </div>
+                <div class="form-field" id="impPasswordBox" style="display:none;">
+                  <label class="form-label">كلمة مرور فك التشفير</label>
+                  <input type="password" class="input" id="impPassword" placeholder="كلمة المرور المستخدمة عند التصدير" autocomplete="off" />
                 </div>
                 <div id="impErrorBox" class="trap-strip hidden" style="background:var(--danger-soft);border-color:var(--danger-border);color:var(--danger-text);"></div>
                 <div class="flex-row" style="justify-content:flex-end;margin-top:4px;">
@@ -2481,6 +2550,12 @@ Model:    ${escapeHtml(l.slug)}</div>
             const incProvs = document.getElementById('expProviders').checked;
             const incKeys = document.getElementById('expKeys').checked;
             const maskSec = document.getElementById('expMaskSecrets').checked;
+            const useEnc = document.getElementById('expEncrypt')?.checked;
+            const pass = useEnc ? (document.getElementById('expPassword')?.value || '') : '';
+            if (useEnc && !pass) {
+              showToast('أدخل كلمة مرور التشفير أولاً', true);
+              return null;
+            }
             if (hasTauriInvoke()) {
               try {
                 const rustPayload = {
@@ -2491,49 +2566,97 @@ Model:    ${escapeHtml(l.slug)}</div>
                   keys: incKeys ? state.keys.map(toRustKey) : [],
                   lists: incLists ? state.lists.map(toRustProfile) : []
                 };
-                return await window.__TAURI__.core.invoke('export_backup', { payload: rustPayload, maskSecrets: maskSec });
+                return await window.__TAURI__.core.invoke('export_backup', {
+                  payload: rustPayload,
+                  maskSecrets: maskSec,
+                  password: useEnc ? pass : null
+                });
               } catch (_e) {}
+            }
+            if (useEnc) {
+              showToast('تشفير النسخة متاح داخل التطبيق المكتبي فقط', true);
+              return null;
             }
             return buildPayload();
           }
 
+          document.getElementById('expEncrypt').addEventListener('change', (e) => {
+            const box = document.getElementById('expPasswordBox');
+            if (box) box.style.display = e.target.checked ? '' : 'none';
+          });
+
           document.getElementById('btnCopyJson').addEventListener('click', async () => {
-            copyText(await buildPayloadWithRust());
+            const out = await buildPayloadWithRust();
+            if (out == null) return;
+            copyText(out);
           });
 
           document.getElementById('btnDownloadJson').addEventListener('click', async () => {
             const jsonStr = await buildPayloadWithRust();
-            const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+            if (jsonStr == null) return;
+            const isEnc = String(jsonStr).startsWith('AQR1:');
+            const blob = new Blob([jsonStr], { type: isEnc ? 'application/octet-stream' : 'application/json;charset=utf-8' });
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            a.download = `ai-router-backup-${new Date().toISOString().slice(0, 10)}.json`;
+            a.download = `ai-router-backup-${new Date().toISOString().slice(0, 10)}${isEnc ? '.json.enc' : '.json'}`;
             document.body.appendChild(a);
             a.click();
             a.remove();
             setTimeout(() => URL.revokeObjectURL(url), 1000);
-            showToast('تم تنزيل ملف النسخة الاحتياطية JSON');
+            showToast(isEnc ? 'تم تنزيل النسخة الاحتياطية المشفّرة' : 'تم تنزيل ملف النسخة الاحتياطية JSON');
           });
         } else {
           const fInp = document.getElementById('impFileInput');
           const txtArea = document.getElementById('impJsonText');
           const errBox = document.getElementById('impErrorBox');
+          const passBox = document.getElementById('impPasswordBox');
+
+          const toggleEncUi = () => {
+            const isEnc = txtArea.value.trim().startsWith('AQR1:');
+            if (passBox) passBox.style.display = isEnc ? '' : 'none';
+          };
 
           fInp.addEventListener('change', (e) => {
             const file = e.target.files?.[0];
             if (!file) return;
             document.getElementById('impFileName').textContent = file.name;
             const reader = new FileReader();
-            reader.onload = () => { txtArea.value = String(reader.result || ''); errBox.classList.add('hidden'); };
+            reader.onload = () => { txtArea.value = String(reader.result || ''); errBox.classList.add('hidden'); toggleEncUi(); };
             reader.readAsText(file);
           });
 
-          document.getElementById('btnRunImport').addEventListener('click', () => {
-            const raw = txtArea.value.trim();
+          txtArea.addEventListener('input', () => { errBox.classList.add('hidden'); toggleEncUi(); });
+
+          document.getElementById('btnRunImport').addEventListener('click', async () => {
+            let raw = txtArea.value.trim();
             if (!raw) {
               errBox.textContent = 'يرجى اختيار ملف JSON أو لصق محتواه أولاً.';
               errBox.classList.remove('hidden');
               return;
+            }
+            // Encrypted envelope: decrypt via Rust before parsing.
+            if (raw.startsWith('AQR1:')) {
+              if (!hasTauriInvoke()) {
+                errBox.textContent = 'الملف مشفّر — فك التشفير متاح داخل التطبيق المكتبي فقط.';
+                errBox.classList.remove('hidden');
+                return;
+              }
+              const pass = document.getElementById('impPassword')?.value || '';
+              if (!pass) {
+                errBox.textContent = 'أدخل كلمة مرور فك التشفير.';
+                errBox.classList.remove('hidden');
+                return;
+              }
+              try {
+                raw = (await window.__TAURI__.core.invoke('decrypt_backup', { data: raw, password: pass })).trim();
+              } catch (err) {
+                errBox.textContent = String(err).includes('كلمة المرور خاطئة')
+                  ? 'كلمة المرور خاطئة أو الملف تالف.'
+                  : 'تعذر فك تشفير الملف: ' + err;
+                errBox.classList.remove('hidden');
+                return;
+              }
             }
             let parsed;
             try { parsed = JSON.parse(raw); } catch (err) {
@@ -2665,7 +2788,38 @@ Model:    ${escapeHtml(l.slug)}</div>
       if (act === 'duplicate-list') { const s = state.lists.find(l => l.id === btn.dataset.listId); if (s) { const c = JSON.parse(JSON.stringify(s)); c.id = 'list-' + Date.now(); c.name += ' (نسخة)'; c.slug += '-copy'; state.lists.push(c); state.selectedListId = c.id; syncListToTauri(c).catch(() => {}); renderAll(); showToast('تم تكرار القائمة'); } return; }
       if (act === 'ask-delete-list') { state.pendingConfirm = { type: 'delete-list', id: btn.dataset.listId }; return renderAll(); }
       if (act === 'cancel-confirm') { state.pendingConfirm = null; return renderAll(); }
-      if (act === 'confirm-delete-list') { takeUndoSnapshot(); deleteListInTauri(btn.dataset.listId); state.lists = state.lists.filter(l => l.id !== btn.dataset.listId); state.pendingConfirm = null; renderAll(); return showToast('تم حذف القائمة', true); }
+      if (act === 'confirm-delete-list') {
+        takeUndoSnapshot();
+        const delList = state.lists.find(l => l.id === btn.dataset.listId);
+        deleteListInTauri(btn.dataset.listId);
+        state.lists = state.lists.filter(l => l.id !== btn.dataset.listId);
+        if (delList) state.aliases.filter(a => a.targetSlug === delList.slug).forEach(a => { deleteModelAliasInTauri(a.alias); });
+        if (delList) state.aliases = state.aliases.filter(a => a.targetSlug !== delList.slug);
+        state.pendingConfirm = null; renderAll(); return showToast('تم حذف القائمة', true);
+      }
+      if (act === 'open-alias-modal') return openAliasModal();
+      if (act === 'save-alias') {
+        const alias = (document.getElementById('mAliasName')?.value || '').trim();
+        const targetSlug = document.getElementById('mAliasTarget')?.value || '';
+        if (!alias) return showToast('أدخل اسماً مستعاراً صالحاً', true);
+        if (!targetSlug || !state.lists.some(l => l.slug === targetSlug)) return showToast('اختر قائمة هدف صحيحة', true);
+        const existing = state.aliases.find(a => a.alias === alias);
+        if (existing) existing.targetSlug = targetSlug;
+        else state.aliases.push({ alias, targetSlug });
+        upsertModelAliasInTauri(alias, targetSlug);
+        closeModal();
+        renderLists();
+        if (window.lucide) lucide.createIcons();
+        return showToast(existing ? 'تم تحديث الاسم المستعار' : 'تم إنشاء الاسم المستعار');
+      }
+      if (act === 'delete-alias') {
+        const alias = btn.dataset.alias;
+        state.aliases = state.aliases.filter(a => a.alias !== alias);
+        deleteModelAliasInTauri(alias);
+        renderLists();
+        if (window.lucide) lucide.createIcons();
+        return showToast('تم حذف الاسم المستعار', true);
+      }
       if (act === 'set-active-step') { const l = state.lists.find(x => x.id === btn.dataset.listId); if (l) { l.activeIndex = Number(btn.dataset.idx); renderAll(); } return; }
       if (act === 'move-step') { const l = state.lists.find(x => x.id === btn.dataset.listId); const i = Number(btn.dataset.idx), d = Number(btn.dataset.dir); if (l && i + d >= 0 && i + d < l.items.length) { [l.items[i], l.items[i + d]] = [l.items[i + d], l.items[i]]; if (l.activeIndex === i) l.activeIndex = i + d; else if (l.activeIndex === i + d) l.activeIndex = i; syncListToTauri(l).catch(() => {}); renderAll(); } return; }
       if (act === 'remove-step') { const l = state.lists.find(x => x.id === btn.dataset.listId); if (l) { takeUndoSnapshot(); l.items = l.items.filter(x => x.uid !== btn.dataset.uid); if (l.activeIndex >= l.items.length) l.activeIndex = Math.max(0, l.items.length - 1); syncListToTauri(l).catch(() => {}); renderAll(); showToast('تمت الإزالة', true); } return; }

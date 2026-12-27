@@ -35,6 +35,7 @@ pub struct AppStateSnapshot {
     pub providers: Vec<ProviderDef>,
     pub keys: Vec<ApiKeyConfig>,
     pub lists: Vec<RoutingProfile>,
+    pub aliases: Vec<crate::models::ModelAlias>,
 }
 
 #[tauri::command]
@@ -65,7 +66,59 @@ pub async fn load_app_state(info: State<'_, AppRuntimeInfo>) -> Result<AppStateS
         providers: state.providers.values().cloned().collect(),
         keys: state.api_keys.values().cloned().collect(),
         lists: state.profiles_by_slug.values().cloned().collect(),
+        aliases: state
+            .model_aliases
+            .iter()
+            .map(|(a, t)| crate::models::ModelAlias {
+                alias: a.clone(),
+                target_slug: t.clone(),
+            })
+            .collect(),
     })
+}
+
+#[tauri::command]
+pub async fn upsert_model_alias(
+    info: State<'_, AppRuntimeInfo>,
+    alias: String,
+    target_slug: String,
+) -> Result<(), String> {
+    let alias = alias.trim().to_string();
+    if alias.is_empty() {
+        return Err("لا يمكن أن يكون الاسم المستعار فارغاً.".into());
+    }
+    let target_slug = target_slug.trim().to_string();
+    {
+        let state = info.router_state.read().await;
+        if !state.profiles_by_slug.contains_key(&target_slug) {
+            return Err(format!("القائمة '{}' غير موجودة.", target_slug));
+        }
+    }
+    let pool_guard = info.db_pool.read().await;
+    if let Some(pool) = pool_guard.as_ref() {
+        db::upsert_model_alias(pool, &alias, &target_slug)
+            .await
+            .map_err(|e| format!("تعذر حفظ الاسم المستعار: {}", e))?;
+    }
+    let mut state = info.router_state.write().await;
+    state.model_aliases.insert(alias, target_slug);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn delete_model_alias(
+    info: State<'_, AppRuntimeInfo>,
+    alias: String,
+) -> Result<(), String> {
+    let pool_guard = info.db_pool.read().await;
+    if let Some(pool) = pool_guard.as_ref() {
+        db::delete_model_alias(pool, &alias)
+            .await
+            .map_err(|e| format!("تعذر حذف الاسم المستعار: {}", e))?;
+    }
+    let mut state = info.router_state.write().await;
+    state.model_aliases.remove(&alias);
+    Ok(())
 }
 
 #[tauri::command]
@@ -203,8 +256,30 @@ pub async fn delete_routing_profile(
 }
 
 #[tauri::command]
-pub fn export_backup(payload: BackupPayloadV3, mask_secrets: bool) -> Result<String, String> {
-    db::serialize_backup_json(&payload, mask_secrets).map_err(|e| e.to_string())
+pub fn export_backup(
+    payload: BackupPayloadV3,
+    mask_secrets: bool,
+    password: Option<String>,
+) -> Result<String, String> {
+    let json = db::serialize_backup_json(&payload, mask_secrets).map_err(|e| e.to_string())?;
+    match password {
+        Some(p) if !p.is_empty() => {
+            crate::keychain::encrypt_backup_with_password(&json, &p)
+                .map_err(|e| e.to_string())
+        }
+        _ => Ok(json),
+    }
+}
+
+/// Decrypt an AQR1-encrypted backup envelope with its password,
+/// returning the plaintext JSON for the UI to parse.
+#[tauri::command]
+pub fn decrypt_backup(data: String, password: String) -> Result<String, String> {
+    if !crate::keychain::is_encrypted_backup(&data) {
+        // Plain JSON export: pass it through unchanged.
+        return Ok(data.trim().to_string());
+    }
+    crate::keychain::decrypt_backup_with_password(&data, &password).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
