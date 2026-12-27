@@ -157,7 +157,19 @@
       max-width: 1280px; margin: 0 auto; height: 100%;
       padding: 0 24px;
       display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      position: relative;
     }
+
+    /* Priority+ overflow menu for the top nav (ResizeObserver-driven) */
+    .nav-overflow-pop {
+      position: absolute; top: calc(100% + 6px); inset-inline-end: 0;
+      display: none; flex-direction: column; min-width: 190px;
+      background: var(--bg-surface, #16171c); border: 1px solid var(--border-hairline);
+      border-radius: var(--r-md); box-shadow: 0 14px 34px rgba(0,0,0,.28);
+      padding: 6px; z-index: 80;
+    }
+    .nav-overflow-pop.open { display: flex; }
+    .nav-overflow-pop .rail-item { height: 40px; padding: 0 12px; border-radius: var(--r-sm); }
 
     /* Iconic 4-Dot Geometric Brand Mark (Sana-inspired) */
     .brand-link {
@@ -871,6 +883,7 @@
       </nav>
 
       <div class="top-actions">
+        <button class="btn btn-ghost btn-icon" id="btnLangToggle" data-action="toggle-lang" title="Switch to English" aria-label="Switch to English" style="font-weight:700;font-size:12.5px;">ع/EN</button>
         <button class="btn btn-ghost btn-icon" id="btnOpenCmd" title="البحث السريع (Ctrl+K)" aria-label="البحث السريع">
           <i data-lucide="search" width="16" height="16"></i>
         </button>

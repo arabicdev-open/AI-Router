@@ -23,6 +23,7 @@ function boot() {
   const { window } = dom;
   window.lucide = { createIcons: () => {} }; // stub icon renderer
   window.HTMLElement.prototype.scrollIntoView = () => {}; // jsdom stub
+  window.ResizeObserver = class { constructor(_cb) {} observe() {} unobserve() {} disconnect() {}; }; // jsdom stub
   window.eval(appJs + "\n;window.__test = { get state() { return state; }, renderAll, renderModels, renderConnect, renderLists, renderAnalytics, renderProviders, openListModal, openAddStepModal, openKeyModal, openCommandPalette, openAliasModal, openBackupModal, toRustProvider };");
   return { dom, window };
 }
@@ -291,6 +292,24 @@ async function main() {
   // toRustProvider carries the protocol
   const rustP = window.__test.toRustProvider(google);
   check("toRustProvider carries protocol", rustP && rustP.protocol === "gemini", rustP?.protocol);
+
+  console.log("== i18n: language toggle & dir switch ==");
+  check("lang toggle button present", !!doc.getElementById("btnLangToggle"));
+  check("default dir is rtl", doc.documentElement.dir === "rtl" || doc.documentElement.dir === "");
+  const navHome = [...doc.querySelectorAll('.rail-item[data-tab="home"]')][0];
+  check("nav label starts Arabic", navHome && navHome.textContent.includes("الرئيسية"));
+  click(window, doc.getElementById("btnLangToggle"));
+  await new Promise(r => setTimeout(r, 100));
+  check("dir switches to ltr", doc.documentElement.dir === "ltr");
+  check("nav label switches to English", navHome && navHome.textContent.includes("Home"), navHome?.textContent);
+  check("lang persisted", window.localStorage.getItem("ai_router_lang") === "en");
+  click(window, doc.getElementById("btnLangToggle"));
+  await new Promise(r => setTimeout(r, 100));
+  check("toggles back to rtl/ar", doc.documentElement.dir === "rtl" && navHome.textContent.includes("الرئيسية"));
+
+  console.log("== top-nav priority+ overflow scaffolding ==");
+  check("overflow button exists in nav", !!doc.querySelector(".top-nav .nav-overflow-btn"));
+  check("overflow popover exists (closed by default)", !!doc.querySelector(".nav-overflow-pop") && !doc.querySelector(".nav-overflow-pop").classList.contains("open"));
 
   console.log(`\n== RESULT: ${passed} passed, ${failed} failed ==`);
   if (failures.length) { console.log("Failures:\n  - " + failures.join("\n  - ")); process.exit(1); }

@@ -17,6 +17,40 @@
 
 
     const PROTOCOL_LABELS = { openai: 'OpenAI', anthropic: 'Anthropic أصلي', gemini: 'Gemini أصلي' };
+    const I18N_TABS = {
+      home: { ar: 'الرئيسية', en: 'Home' },
+      lists: { ar: 'قوائمي الذكية', en: 'My Smart Lists' },
+      models: { ar: 'مكتبة النماذج', en: 'Model Library' },
+      providers: { ar: 'مزوّدو الخدمة', en: 'Providers' },
+      analytics: { ar: 'الاستهلاك والإحصائيات', en: 'Usage & Analytics' },
+      connect: { ar: 'ربط التطبيقات', en: 'Connect Apps' }
+    };
+    function t(ar, en) { return state.lang === 'en' ? en : ar; }
+    function applyLang() {
+      const isEn = state.lang === 'en';
+      document.documentElement.dir = isEn ? 'ltr' : 'rtl';
+      document.documentElement.lang = state.lang;
+      document.querySelectorAll('.rail-item[data-tab]').forEach(b => {
+        const entry = I18N_TABS[b.dataset.tab];
+        const label = b.querySelector('span:not(.rail-pill)');
+        if (entry && label) label.textContent = isEn ? entry.en : entry.ar;
+      });
+      document.querySelectorAll('.brand-title').forEach(el => { el.textContent = isEn ? 'Local AI Router' : 'موجّه الذكاء المحلي'; });
+      const lt = document.getElementById('btnLangToggle');
+      if (lt) {
+        lt.setAttribute('title', isEn ? 'التبديل إلى العربية' : 'Switch to English');
+        lt.setAttribute('aria-label', isEn ? 'التبديل إلى العربية' : 'Switch to English');
+      }
+      // Nav labels changed width: re-run the Priority+ balance.
+      if (window.__navBalance) window.__navBalance();
+    }
+    function toggleLang() {
+      state.lang = state.lang === 'en' ? 'ar' : 'en';
+      try { localStorage.setItem('ai_router_lang', state.lang); } catch (_e) {}
+      applyLang();
+      renderAll();
+      if (window.lucide) lucide.createIcons();
+    }
     const PROVIDER_LINKS = {
       'p-google': { url: 'https://aistudio.google.com/docs/pricing', step: 'سجّل بحساب Google ثم اضغط Get API Key وانسخ المفتاح مباشرة.' },
       'p-groq': { url: 'https://console.groq.com/docs/rate-limits', step: 'أنشئ حساباً مجانياً في Groq Console ثم أنشئ مفتاح API من قسم API Keys.' },
@@ -150,6 +184,7 @@
        ========================================================================= */
     const INITIAL_STATE = {
       activeTab: 'home',
+      lang: (function () { try { return localStorage.getItem('ai_router_lang') || 'ar'; } catch (_e) { return 'ar'; } })(),
       theme: 'dark',
       floatingCollapsed: true,
       providers: JSON.parse(JSON.stringify(INITIAL_PROVIDERS)),
@@ -391,15 +426,15 @@
         <section class="sana-hero">
           <div class="sana-eyebrow">
             <span class="pulse-dot"></span>
-            <span>ضمان $0.00 للمفاتيح المجانية · يعمل محلياً على جهازك</span>
+            <span>${t('ضمان $0.00 للمفاتيح المجانية · يعمل محلياً على جهازك', 'Free keys guaranteed at $0.00 · runs locally on your machine')}</span>
           </div>
-          <h1 class="sana-hero-title">موجّه ذكاء محلي <em>لكل</em> تطبيقاتك</h1>
+          <h1 class="sana-hero-title">${t('موجّه ذكاء محلي <em>لكل</em> تطبيقاتك', 'A local AI router <em>for all</em> your apps')}</h1>
           <p class="sana-hero-sub">
             منصة واحدة تجمع ${freeProvCount} مزوّداً مجانياً ومزوّديك المدفوعين في بوابة محلية فائقة السرعة، مع تبديل تلقائي وفحص حي للنماذج في ثوانٍ.
           </p>
           <div class="sana-hero-cta">
             <button class="btn btn-primary" data-action="open-onboarding">
-              <span>ابدأ في 60 ثانية</span>
+              <span>${t('ابدأ في 60 ثانية', 'Start in 60 seconds')}</span>
               <i data-lucide="arrow-left" width="15" height="15"></i>
             </button>
             <button class="btn" data-action="open-add-key-any">
@@ -669,8 +704,8 @@
       el.innerHTML = `
         <div class="page-head">
           <div>
-            <h1 class="page-title">قوائمي الذكية</h1>
-            <p class="page-sub">خصّص قوائمك بالكامل مع تحديد المزود والمفتاح لكل نموذج، وإعادة الترتيب والحذف مع إمكانية التراجع.</p>
+            <h1 class="page-title">${t('قوائمي الذكية', 'My Smart Lists')}</h1>
+            <p class="page-sub">${t('خصّص قوائمك بالكامل مع تحديد المزود والمفتاح لكل نموذج، وإعادة الترتيب والحذف مع إمكانية التراجع.', 'Fully customize your lists: pick provider and key per model, reorder, delete, undo.')}</p>
           </div>
           <button class="btn btn-primary" data-action="open-list-modal"><i data-lucide="plus" width="15" height="15"></i> إنشاء قائمة جديدة</button>
         </div>
@@ -714,8 +749,8 @@
       el.innerHTML = `
         <div class="page-head">
           <div>
-            <h1 class="page-title">مكتبة النماذج وقدراتها</h1>
-            <p class="page-sub">يظهر اسم المفتاح ووسمه (مجاني/مدفوع) بجانب كل نموذج مع فلترة فورية حسب القدرات والخصوصية.</p>
+            <h1 class="page-title">${t('مكتبة النماذج وقدراتها', 'Model Library & Capabilities')}</h1>
+            <p class="page-sub">${t('يظهر اسم المفتاح ووسمه (مجاني/مدفوع) بجانب كل نموذج مع فلترة فورية حسب القدرات والخصوصية.', 'Key name and tier (free/paid) shown beside each model with instant capability and privacy filters.')}</p>
           </div>
         </div>
         <div class="surface stack-sm" style="margin-bottom:16px;">
@@ -786,8 +821,8 @@
       el.innerHTML = `
         <div class="page-head">
           <div>
-            <h1 class="page-title">مزوّدو الخدمة والمفاتيح (${state.providers.length} مزوّداً)</h1>
-            <p class="page-sub">روابط مباشرة وإرشادات واضحة لكل مزوّد، مع توضيح كيفية ضمان الاستخدام المجاني ($0.00) وأهم التنبيهات قبل التفعيل.</p>
+            <h1 class="page-title">${t(`مزوّدو الخدمة والمفاتيح (${state.providers.length} مزوّداً)`, `Providers & Keys (${state.providers.length})`)}</h1>
+            <p class="page-sub">${t('روابط مباشرة وإرشادات واضحة لكل مزوّد، مع توضيح كيفية ضمان الاستخدام المجاني ($0.00) وأهم التنبيهات قبل التفعيل.', 'Direct links and clear guidance per provider, with $0.00 free-tier guarantees and pre-activation warnings.')}</p>
           </div>
           <div class="flex-row">
             <button class="btn btn-sm" data-action="toggle-expand-all-traps">
@@ -924,7 +959,7 @@
 
       el.innerHTML = `
         <div class="page-head">
-          <div><h1 class="page-title">الاستهلاك والإحصائيات</h1><p class="page-sub">قياس دقيق للاستهلاك والتوكنات والتكلفة والتوفير لكل نموذج ومفتاح ومزود وتطبيق مرتبط.</p></div>
+          <div><h1 class="page-title">${t('الاستهلاك والإحصائيات', 'Usage & Analytics')}</h1><p class="page-sub">${t('قياس دقيق للاستهلاك والتوكنات والتكلفة والتوفير لكل نموذج ومفتاح ومزود وتطبيق مرتبط.', 'Precise tracking of tokens, cost and savings per model, key, provider and connected app.')}</p></div>
           <div class="chip-group">
             <button class="chip" aria-pressed="${f.analyticsRange === 'day'}" data-action="analytics-range" data-val="day">اليوم</button>
             <button class="chip" aria-pressed="${f.analyticsRange === 'week'}" data-action="analytics-range" data-val="week">7 أيام</button>
@@ -1115,7 +1150,7 @@
       const el = document.getElementById('view-connect');
       el.innerHTML = `
         <div class="page-head">
-          <div><h1 class="page-title">ربط التطبيقات الخارجية</h1><p class="page-sub">استخدم نقطة الاتصال المحلية في OpenCode وClaude Code وComfyUI وHermes واختر اسم القائمة كنموذج.</p></div>
+          <div><h1 class="page-title">${t('ربط التطبيقات الخارجية', 'Connect External Apps')}</h1><p class="page-sub">${t('استخدم نقطة الاتصال المحلية في OpenCode وClaude Code وComfyUI وHermes واختر اسم القائمة كنموذج.', 'Use the local endpoint in OpenCode, Claude Code, ComfyUI and Hermes, picking a list name as the model.')}</p></div>
         </div>
         <div class="grid-3">
           ${state.lists.map(l => `
@@ -2828,6 +2863,7 @@ Model:    ${escapeHtml(l.slug)}</div>
       }
       if (act === 'open-alias-modal') return openAliasModal();
       if (act === 'change-protocol') return openProtocolModal(btn.dataset.providerId);
+      if (act === 'toggle-lang') return toggleLang();
       if (act === 'save-protocol') {
         const pid = btn.dataset.providerId;
         const p = getProvider(pid);
@@ -2985,9 +3021,66 @@ Model:    ${escapeHtml(l.slug)}</div>
       // In a normal browser, the default target="_blank" behaviour applies.
     });
 
+    /* Priority+ top-nav overflow: items demote into a "المزيد" dropdown only
+       when they actually stop fitting (ResizeObserver), instead of hiding the
+       whole nav at an arbitrary breakpoint. Below 900px the mobile menu takes
+       over and the nav is hidden anyway. */
+    function setupTopNavOverflow() {
+      const nav = document.querySelector('.top-nav');
+      const header = document.querySelector('.top-header-inner');
+      if (!nav || !header || typeof window.ResizeObserver === 'undefined') return;
+
+      const pop = document.createElement('div');
+      pop.className = 'nav-overflow-pop';
+      const moreBtn = document.createElement('button');
+      moreBtn.className = 'rail-item nav-overflow-btn';
+      moreBtn.setAttribute('aria-haspopup', 'true');
+      moreBtn.style.display = 'none';
+      moreBtn.innerHTML = '<span>المزيد</span>';
+      header.appendChild(pop);
+      nav.appendChild(moreBtn);
+
+      const closePop = () => pop.classList.remove('open');
+
+      function balance() {
+        // Hidden nav (mobile) -> restore everything.
+        if (nav.offsetWidth === 0) {
+          while (pop.firstElementChild) nav.insertBefore(pop.firstElementChild, moreBtn);
+          moreBtn.style.display = 'none';
+          closePop();
+          return;
+        }
+        // Restore all demoted items, then re-demote from the end until it fits.
+        while (pop.firstElementChild) nav.insertBefore(pop.firstElementChild, moreBtn);
+        let guard = 0;
+        while (nav.scrollWidth > nav.clientWidth && guard++ < 30) {
+          const items = [...nav.querySelectorAll('.rail-item:not(.nav-overflow-btn)')];
+          if (items.length <= 1) break; // never demote the last visible tab
+          pop.appendChild(items[items.length - 1]);
+        }
+        moreBtn.style.display = pop.firstElementChild ? '' : 'none';
+        if (!pop.firstElementChild) closePop();
+      }
+
+      moreBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        pop.classList.toggle('open');
+      });
+      // Tab clicks inside the popover use the global .rail-item delegation;
+      // just close the menu afterwards.
+      pop.addEventListener('click', () => closePop());
+      document.addEventListener('click', (e) => {
+        if (!pop.contains(e.target) && !moreBtn.contains(e.target)) closePop();
+      });
+      document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePop(); });
+
+      new ResizeObserver(() => balance()).observe(nav);
+      window.__navBalance = balance;
+      balance();
+    }
+
     // Seamless Desktop Bridge: automatically binds to local Rust/SQLite engine when running inside Tauri v2
-    if (hasTauriInvoke()) {
-      if (window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
+    if (hasTauriInvoke()) {      if (window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
         window.__TAURI__.event.listen('tray-check-updates', () => {
           checkAppUpdates();
         }).catch(() => {});
@@ -3003,4 +3096,6 @@ Model:    ${escapeHtml(l.slug)}</div>
       }).catch(() => {});
       hydrateFromTauriDb();
     }
+    applyLang();
     renderAll();
+    setupTopNavOverflow();

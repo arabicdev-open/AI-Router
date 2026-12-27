@@ -1338,4 +1338,259 @@ mod tests {
         let err = resolve_provider_endpoint_and_key(base, "only_token_without_account_id");
         assert!(err.is_err());
     }
+
+    // -----------------------------------------------------------------------
+    // End-to-end proxy tests: a mock upstream (axum) + the real proxy router,
+    // full HTTP round-trips through failover, aliases and header cooldowns.
+    // -----------------------------------------------------------------------
+
+    use crate::models::{
+        ApiKeyConfig, BillingTag, CapAction, ModelCapabilities, MultiKeyPolicy, ProfileKeyItem,
+        ProviderDef, RequirementType, RoutingProfile,
+    };
+    use std::collections::HashMap;
+
+    fn e2e_provider(id: &str, base_url: &str) -> ProviderDef {
+        ProviderDef {
+            id: id.into(),
+            name: format!("Mock {id}"),
+            category: "llm".into(),
+            billing_mode: BillingTag::Free,
+            req_type: RequirementType::NoCard,
+            req_details: String::new(),
+            safe_procedure: String::new(),
+            traps: vec![],
+            multi_key_policy: MultiKeyPolicy::Allowed,
+            multi_key_note: String::new(),
+            base_url: base_url.into(),
+            reset_timezone: "UTC".into(),
+            trains_on_free_data: false,
+            is_enabled: true,
+            protocol: "openai".into(),
+        }
+    }
+
+    fn e2e_key(id: &str, provider_id: &str, key_ref: &str) -> ApiKeyConfig {
+        let mut k = ApiKeyConfig {
+            id: id.into(),
+            provider_id: provider_id.into(),
+            key_name: format!("Key {id}"),
+            billing_tag: BillingTag::Free,
+            keychain_ref: key_ref.into(),
+            secret_masked: "***".into(),
+            zero_charge_guard: false,
+            zero_charge_hard_stop_pct: 0.95,
+            rpm_limit: Some(100),
+            rpd_limit: Some(1000),
+            tpm_limit: None,
+            tpd_limit: None,
+            monthly_budget_usd: 0.0,
+            daily_budget_usd: 0.0,
+            input_price_per_1m_usd: 0.0,
+            output_price_per_1m_usd: 0.0,
+            cap_action: CapAction::StopAndFailover,
+            status: BucketStatus::Healthy,
+            cooldown_until_utc: None,
+            used_requests_today: 0,
+            used_tokens_today: 0,
+            spent_today_usd: 0.0,
+            spent_month_usd: 0.0,
+            last_reset_date: None,
+            last_reset_month: None,
+            is_enabled: true,
+            model_limits: HashMap::new(),
+        };
+        k.enforce_invariants();
+        k
+    }
+
+    fn e2e_item(id: &str, provider_id: &str, key_id: &str, model: &str) -> ProfileKeyItem {
+        ProfileKeyItem {
+            id: id.into(),
+            provider_id: provider_id.into(),
+            key_id: key_id.into(),
+            remote_model_id: model.into(),
+            display_name: model.into(),
+            capabilities: ModelCapabilities::default(),
+            context_window: 128_000,
+            is_enabled: true,
+        }
+    }
+
+    fn e2e_profile(slug: &str, items: Vec<ProfileKeyItem>) -> RoutingProfile {
+        RoutingProfile {
+            id: format!("prof-{slug}"),
+            slug: slug.into(),
+            title: slug.into(),
+            filter_tags: vec![],
+            min_context_window: 0,
+            enforce_filter_mode: "off".into(),
+            no_consecutive_prov: false,
+            strict_unique_prov: false,
+            no_training_only: false,
+            ttft_timeout_ms: 8_000,
+            ordered_model_ids: vec![],
+            ordered_key_items: items,
+        }
+    }
+
+    /// Mock upstream: bearer "sk-first" always 429s with a Retry-After hint;
+    /// everyone else gets 200 echoing the requested model name.
+    async fn spawn_mock_upstream() -> String {
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|headers: HeaderMap, body: axum::Json<Value>| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if auth.contains("sk-first") {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [
+                            (header::RETRY_AFTER, "120"),
+                            (header::CONTENT_TYPE, "application/json"),
+                        ],
+                        r#"{"error":"daily quota"}"#.to_string(),
+                    )
+                        .into_response();
+                }
+                let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("");
+                axum::Json(json!({
+                    "choices": [ { "message": { "role": "assistant", "content": format!("echo:{model}") } } ],
+                    "usage": { "prompt_tokens": 5, "completion_tokens": 3 }
+                }))
+                .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    async fn spawn_proxy(state: RouterState) -> (String, Arc<ProxyContext>) {
+        std::env::set_var("LOCAL_ROUTER_DISABLE_KEYRING", "1");
+        let tmp = std::env::temp_dir().join(format!("e2e_secrets_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let secrets = Arc::new(SecretStore::new(tmp, Some("e2e-pass".into())));
+        let ctx = Arc::new(ProxyContext {
+            router_state: Arc::new(RwLock::new(state)),
+            secrets: secrets.clone(),
+            local_bearer_token: "local-test-token".into(),
+            http_client: reqwest::Client::new(),
+            db_pool: Arc::new(RwLock::new(None)),
+        });
+        let app = build_router(ctx.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), ctx)
+    }
+
+    #[tokio::test]
+    async fn e2e_429_failover_uses_retry_after_header_and_second_key() {
+        let upstream = spawn_mock_upstream().await;
+        let mut state = RouterState::default();
+        state.providers.insert("p-e2e".into(), e2e_provider("p-e2e", &upstream));
+        state.api_keys.insert("k-first".into(), e2e_key("k-first", "p-e2e", "e2e-ref-first"));
+        state.api_keys.insert("k-second".into(), e2e_key("k-second", "p-e2e", "e2e-ref-second"));
+        state.profiles_by_slug.insert(
+            "e2e".into(),
+            e2e_profile(
+                "e2e",
+                vec![
+                    e2e_item("i1", "p-e2e", "k-first", "m-one"),
+                    e2e_item("i2", "p-e2e", "k-second", "m-two"),
+                ],
+            ),
+        );
+
+        let (proxy_base, ctx) = spawn_proxy(state).await;
+        ctx.secrets.set_secret("e2e-ref-first", "sk-first").unwrap();
+        ctx.secrets.set_secret("e2e-ref-second", "sk-second").unwrap();
+
+        let resp = reqwest::Client::new()
+            .post(format!("{proxy_base}/v1/chat/completions"))
+            .bearer_auth("local-test-token")
+            .json(&json!({ "model": "e2e", "messages": [ { "role": "user", "content": "hi" } ] }))
+            .send()
+            .await
+            .expect("proxy request");
+        assert_eq!(resp.status().as_u16(), 200, "failover must land on the second key");
+        let body: Value = resp.json().await.expect("json body");
+        let content = body.pointer("/choices/0/message/content").and_then(|c| c.as_str()).unwrap_or_default();
+        assert_eq!(content, "echo:m-two", "the request must carry the second candidate's remote model");
+
+        let st = ctx.router_state.read().await;
+        let first = st.api_keys.get("k-first").expect("first key");
+        assert!(
+            matches!(first.status, BucketStatus::SoftCooldown),
+            "429 must cool the first key, got {:?}",
+            first.status
+        );
+        let until = first.cooldown_until_utc.clone().unwrap_or_default();
+        assert!(!until.is_empty(), "retry-after header must set an explicit cooldown");
+        assert_eq!(first.used_requests_today, 0, "the failing key must not record usage");
+        let second = st.api_keys.get("k-second").expect("second key");
+        assert_eq!(second.used_requests_today, 1, "the succeeding key records exactly one request");
+    }
+
+    #[tokio::test]
+    async fn e2e_alias_resolves_to_target_list() {
+        let upstream = spawn_mock_upstream().await;
+        let mut state = RouterState::default();
+        state.providers.insert("p-e2e".into(), e2e_provider("p-e2e", &upstream));
+        state.api_keys.insert("k-alias".into(), e2e_key("k-alias", "p-e2e", "e2e-ref-alias"));
+        state.profiles_by_slug.insert(
+            "target-list".into(),
+            e2e_profile("target-list", vec![e2e_item("i1", "p-e2e", "k-alias", "m-remote")]),
+        );
+        state.model_aliases.insert("my-alias".into(), "target-list".into());
+
+        let (proxy_base, ctx) = spawn_proxy(state).await;
+        ctx.secrets.set_secret("e2e-ref-alias", "sk-alias").unwrap();
+
+        let resp = reqwest::Client::new()
+            .post(format!("{proxy_base}/v1/chat/completions"))
+            .bearer_auth("local-test-token")
+            .json(&json!({ "model": "my-alias", "messages": [ { "role": "user", "content": "hi" } ] }))
+            .send()
+            .await
+            .expect("alias request");
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: Value = resp.json().await.expect("json");
+        let content = body.pointer("/choices/0/message/content").and_then(|c| c.as_str()).unwrap_or_default();
+        assert_eq!(content, "echo:m-remote", "alias must route through the target list's remote model");
+
+        // /v1/models must advertise the alias too.
+        let models = reqwest::Client::new()
+            .get(format!("{proxy_base}/v1/models"))
+            .bearer_auth("local-test-token")
+            .send()
+            .await
+            .expect("models");
+        let mbody: Value = models.json().await.expect("models json");
+        let ids: Vec<&str> = mbody["data"]
+            .as_array()
+            .map(|d| d.iter().filter_map(|x| x.get("id").and_then(|i| i.as_str())).collect())
+            .unwrap_or_default();
+        assert!(ids.contains(&"my-alias"), "alias must appear in /v1/models: {ids:?}");
+        assert!(ids.contains(&"target-list"), "list slug must appear in /v1/models: {ids:?}");
+    }
+
+    #[tokio::test]
+    async fn e2e_invalid_token_rejected() {
+        let upstream = spawn_mock_upstream().await;
+        let (proxy_base, _ctx) = spawn_proxy(RouterState::default()).await;
+        let resp = reqwest::Client::new()
+            .post(format!("{proxy_base}/v1/chat/completions"))
+            .bearer_auth("wrong-token")
+            .json(&json!({ "model": "x", "messages": [] }))
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(resp.status().as_u16(), 401);
+        let _ = upstream;
+    }
 }

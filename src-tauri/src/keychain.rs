@@ -36,27 +36,39 @@ impl SecretStore {
         }
     }
 
+    /// LOCAL_ROUTER_DISABLE_KEYRING=1 forces the encrypted-vault fallback
+    /// (tests/CI without an OS keyring service).
+    fn keyring_disabled() -> bool {
+        std::env::var("LOCAL_ROUTER_DISABLE_KEYRING").as_deref() == Ok("1")
+    }
+
     pub fn set_secret(&self, key_ref: &str, secret_value: &str) -> Result<(), SecretError> {
-        if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, key_ref) {
-            if entry.set_password(secret_value).is_ok() {
-                return Ok(());
+        if !Self::keyring_disabled() {
+            if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, key_ref) {
+                if entry.set_password(secret_value).is_ok() {
+                    return Ok(());
+                }
             }
         }
         self.set_in_encrypted_vault(key_ref, secret_value)
     }
 
     pub fn get_secret(&self, key_ref: &str) -> Result<String, SecretError> {
-        if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, key_ref) {
-            if let Ok(val) = entry.get_password() {
-                return Ok(val);
+        if !Self::keyring_disabled() {
+            if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, key_ref) {
+                if let Ok(val) = entry.get_password() {
+                    return Ok(val);
+                }
             }
         }
         self.get_from_encrypted_vault(key_ref)
     }
 
     pub fn delete_secret(&self, key_ref: &str) -> Result<(), SecretError> {
-        if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, key_ref) {
-            let _ = entry.delete_credential();
+        if !Self::keyring_disabled() {
+            if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, key_ref) {
+                let _ = entry.delete_credential();
+            }
         }
         let _ = self.delete_from_encrypted_vault(key_ref);
         Ok(())
