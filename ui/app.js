@@ -1018,14 +1018,25 @@ Model:    ${escapeHtml(l.slug)}</div>
     /* =========================================================================
        ui-sdk COMMAND PALETTE (Ctrl+K) & MODALS
        ========================================================================= */
+    let lastModalOpener = null;
     function openModal(html) {
+      lastModalOpener = document.activeElement;
       document.getElementById('modalPanel').innerHTML = html;
       document.getElementById('modalRoot').classList.remove('hidden');
       if (window.lucide) lucide.createIcons();
+      // Focus management (constitution §3): focus the first control inside the modal.
+      const firstFocusable = document.getElementById('modalPanel')
+        .querySelector('input, select, textarea, button:not([data-action="close-modal"])');
+      if (firstFocusable) firstFocusable.focus();
     }
     function closeModal() {
       document.getElementById('modalRoot').classList.add('hidden');
       document.getElementById('modalPanel').innerHTML = '';
+      // Return focus to the element that opened the modal.
+      if (lastModalOpener && typeof lastModalOpener.focus === 'function' && document.contains(lastModalOpener)) {
+        lastModalOpener.focus();
+      }
+      lastModalOpener = null;
     }
 
     function openCommandPalette() {
@@ -1576,12 +1587,14 @@ Model:    ${escapeHtml(l.slug)}</div>
       const prov = getProvider(spid);
       const showWarn = !ex && prov && prov.multiKeyPolicy === 'prohibited' && getKeysForProvider(prov.id).length >= 1;
       const defBill = ex ? ex.billingType : (prov && prov.billingMode === 'paid' ? 'paid' : 'free');
+      const needsAccountId = prov && /\{(ID|ACCOUNT_ID)\}/.test(prov.baseUrl || '');
       let lastVerify = null;
 
       openModal(`
         <div class="modal-header"><h3 class="font-bold">${ex ? 'تخصيص وإدارة حدود المفتاح' : 'إضافة مفتاح API جديد'}</h3><button class="btn btn-ghost btn-icon-sm" data-action="close-modal"><i data-lucide="x" width="16" height="16"></i></button></div>
         <div class="modal-body">
           ${showWarn ? `<div class="trap-strip" style="background:var(--danger-soft);border-color:var(--danger-border);color:var(--danger-text);"><strong>تنبيه:</strong> ${escapeHtml(prov.multiKeyNote)}</div>` : ''}
+          ${needsAccountId ? `<div class="trap-strip"><strong>صيغة المفتاح لهذا المزوّد:</strong> أدخل <span class="mono">ACCOUNT_ID:API_TOKEN</span> — يُستبدل {ID} في الرابط تلقائياً عند الفحص والاستخدام.</div>` : ''}
           <div class="form-grid">
             <div class="form-field full"><label class="form-label">مزوّد الخدمة</label><select class="select" id="mKeyProv" ${ex ? 'disabled' : ''}>${state.providers.map(p => `<option value="${escapeHtml(p.id)}" ${p.id === spid ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}</select></div>
             <div class="form-field"><label class="form-label">اسم المفتاح</label><input class="input" id="mKeyName" value="${escapeHtml(ex?.name || '')}" placeholder="مثلاً: مفتاح OpenAI 50K" /></div>
@@ -1662,18 +1675,23 @@ Model:    ${escapeHtml(l.slug)}</div>
           return;
         }
 
-        // Strict gate: a real secret may only be saved after a successful live
-        // verification of that exact secret (invalid keys are never stored).
+        // Strict gate: a real secret may only be saved after a live verification
+        // of that exact secret. Invalid keys are hard-blocked; providers whose API
+        // has no /models route (audio/search/Cloudflare-style REST) are allowed
+        // with a warning since validity cannot be auto-confirmed.
         if (!secretUnchanged) {
           if (!lastVerify || lastVerify.verifiedSecret !== rawSec) {
             const res = await runKeyVerify();
-            if (!res.ok) {
+            if (!res.ok && res.status !== 'endpoint_not_found') {
               showToast(res.status === 'invalid_key'
                 ? 'المفتاح غير صالح — لن يُحفظ. صحّحه ثم أعد الفحص.'
                 : 'تعذر التحقق من المفتاح — لن يُحفظ. تحقق من الاتصال وأعد الفحص.', 'error');
               return;
             }
-          } else if (!lastVerify.ok) {
+            if (!res.ok) {
+              showToast('حفظنا المفتاح دون تأكيد آلي: هذا الرابط لا يدعم /models — أضف أسماء النماذج يدوياً من لوحة المزوّد.', 'info');
+            }
+          } else if (!lastVerify.ok && lastVerify.status !== 'endpoint_not_found') {
             showToast('المفتاح الحالي لم يجتز الفحص — صحّحه وأعد الفحص قبل الحفظ.', 'error');
             return;
           }
@@ -1915,7 +1933,7 @@ Model:    ${escapeHtml(l.slug)}</div>
               showToast('الصق مفتاح API من لوحة المزوّد أولاً — لا يمكن الحفظ بمفتاح فارغ داخل تطبيق سطح المكتب.', 'error');
               return;
             }
-            if (!lastVerifyRes.ok && rawEnteredSecret) {
+            if (!lastVerifyRes.ok && rawEnteredSecret && lastVerifyRes.status !== 'endpoint_not_found') {
               vBox.innerHTML = renderVerifyResultHtml(lastVerifyRes);
               btn.disabled = false;
               btn.innerHTML = 'إعادة الفحص والحفظ <i data-lucide="arrow-left" width="14" height="14"></i>';
@@ -1924,6 +1942,8 @@ Model:    ${escapeHtml(l.slug)}</div>
                 ? 'المفتاح غير صالح — لن يُحفظ. صحّحه ثم أعد الفحص.'
                 : 'تعذر التحقق من المفتاح — لن يُحفظ. تحقق من الاتصال وأعد المحاولة.', 'error');
               return;
+            } else if (!lastVerifyRes.ok && rawEnteredSecret && lastVerifyRes.status === 'endpoint_not_found') {
+              showToast('هذا الرابط لا يدعم /models — حُفظ المفتاح دون تأكيد آلي. أضف أسماء النماذج يدوياً.', 'info');
             }
 
             const secretMasked = rawEnteredSecret ? (rawEnteredSecret.length > 10 ? rawEnteredSecret.slice(0, 6) + '...' + rawEnteredSecret.slice(-4) : rawEnteredSecret) : 'free_demo...01A';
@@ -2498,6 +2518,22 @@ Model:    ${escapeHtml(l.slug)}</div>
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') closeModal();
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openCommandPalette(); }
+    });
+
+    // Focus trap (constitution §3): keep Tab navigation inside an open modal.
+    document.getElementById('modalRoot').addEventListener('keydown', (e) => {
+      if (e.key !== 'Tab') return;
+      const panel = document.getElementById('modalPanel');
+      const focusables = Array.from(panel.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])'))
+        .filter(el => !el.disabled && el.offsetParent !== null || el === document.activeElement);
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !panel.contains(document.activeElement))) {
+        e.preventDefault(); last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !panel.contains(document.activeElement))) {
+        e.preventDefault(); first.focus();
+      }
     });
 
     // Open external provider links in the OS browser. Inside the Tauri webview,

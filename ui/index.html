@@ -127,7 +127,7 @@
       font-family: var(--font-sans);
       background: var(--bg-canvas);
       color: var(--ink-primary);
-      line-height: 1.65;
+      line-height: 1.8;
       min-height: 100vh;
       overflow-x: hidden;
     }
@@ -175,8 +175,8 @@
     }
     .clover-mark span:nth-child(1) { top: 0; left: 50%; transform: translateX(-50%); background: var(--lime); }
     .clover-mark span:nth-child(2) { bottom: 0; left: 50%; transform: translateX(-50%); }
-    .clover-mark span:nth-child(3) { left: 0; top: 50%; transform: translateY(-50%); }
-    .clover-mark span:nth-child(4) { right: 0; top: 50%; transform: translateY(-50%); }
+    .clover-mark span:nth-child(3) { inset-inline-start: 0; top: 50%; transform: translateY(-50%); }
+    .clover-mark span:nth-child(4) { inset-inline-end: 0; top: 50%; transform: translateY(-50%); }
     .brand-link:hover .clover-mark span:nth-child(1) { transform: translateX(-50%) scale(1.18); }
     .brand-title { font-weight: 700; font-size: 15px; letter-spacing: -0.015em; }
 
@@ -200,7 +200,7 @@
       color: var(--ink-primary); font-weight: 600;
     }
     .top-nav .rail-item[aria-selected="true"]::after {
-      content: ''; position: absolute; bottom: 0; left: 10px; right: 10px;
+      content: ''; position: absolute; bottom: 0; inset-inline: 10px;
       height: 1.5px; background: var(--ink-primary);
     }
     .rail-pill {
@@ -223,8 +223,8 @@
     }
     .rail-backdrop.open { display: block; }
     .mobile-drawer {
-      display: none; position: fixed; top: 0; bottom: 0; right: 0; width: 280px; z-index: 90;
-      background: var(--bg-rail); border-left: 1px solid var(--border-hairline);
+      display: none; position: fixed; top: 0; bottom: 0; inset-inline-end: 0; width: 280px; z-index: 90;
+      background: var(--bg-rail); border-inline-start: 1px solid var(--border-hairline);
       padding: 20px 16px; flex-direction: column; gap: 16px;
     }
     .mobile-drawer.open { display: flex; }
@@ -384,7 +384,7 @@
       display: flex; align-items: center; justify-content: space-between; gap: 10px;
       padding: 8px 10px; border-radius: 11px;
       background: transparent; border: 1px solid transparent;
-      cursor: pointer; width: 100%; text-align: right;
+      cursor: pointer; width: 100%; text-align: start;
       transition: background 150ms ease, border-color 150ms ease;
     }
     .knowledge-row:hover { background: rgba(255, 255, 255, 0.05); border-color: var(--border-hairline); }
@@ -400,7 +400,7 @@
       padding: 10px 11px; border-radius: 12px;
       background: var(--bg-rail); border: 1px solid var(--border-hairline);
       color: var(--ink-secondary); font-size: 12px; font-weight: 500;
-      cursor: pointer; text-align: right;
+      cursor: pointer; text-align: start;
       transition: all 150ms var(--ease-out);
     }
     .task-pill-btn:hover { border-color: var(--border-strong); color: var(--ink-primary); background: var(--bg-surface-hover); }
@@ -566,8 +566,8 @@
     }
     .input:focus, .select:focus { outline: none; border-color: var(--border-focus); }
     .search-wrap { position: relative; flex: 1; min-width: 220px; }
-    .search-wrap i, .search-wrap svg { position: absolute; right: 13px; top: 50%; transform: translateY(-50%); color: var(--ink-muted); pointer-events: none; width: 15px; height: 15px; }
-    .search-wrap .input { padding-right: 36px; border-radius: var(--r-pill); }
+    .search-wrap i, .search-wrap svg { position: absolute; inset-inline-end: 13px; top: 50%; transform: translateY(-50%); color: var(--ink-muted); pointer-events: none; width: 15px; height: 15px; }
+    .search-wrap .input { padding-inline-end: 36px; border-radius: var(--r-pill); }
 
     /* =========================================================================
        PROGRESS, STEPPER DOTS & ROUTING LISTS
@@ -586,7 +586,7 @@
 
     .lists-split { display: grid; grid-template-columns: 290px minmax(0, 1fr); gap: 18px; align-items: start; }
     .list-pill-card {
-      width: 100%; text-align: right;
+      width: 100%; text-align: start;
       padding: 14px 16px; border-radius: var(--r-md);
       border: 1px solid var(--border-hairline); background: var(--bg-surface);
       cursor: pointer; transition: all 160ms var(--ease-out);
@@ -662,7 +662,8 @@
     .table-wrap { overflow-x: auto; border: 1px solid var(--border-hairline); border-radius: var(--r-md); }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th {
-      text-align: right; padding: 11px 14px; font-size: 11.5px; font-weight: 600;
+      text-align: start; position: sticky; top: 0; z-index: 1;
+      padding: 11px 14px; font-size: 11.5px; font-weight: 600;
       color: var(--ink-muted); background: var(--bg-rail);
       border-bottom: 1px solid var(--border-hairline); white-space: nowrap;
     }
@@ -683,7 +684,7 @@
        COLLAPSIBLE FLOATING MONITOR HUD
        ========================================================================= */
     .floating-hud {
-      position: fixed; bottom: 20px; right: 20px; z-index: 70;
+      position: fixed; bottom: 20px; inset-inline-end: 20px; z-index: 70;
       width: 345px; max-width: calc(100vw - 32px);
       background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
       backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
@@ -752,7 +753,7 @@
     }
 
     .toast-stack {
-      position: fixed; top: 76px; left: 20px; z-index: 120;
+      position: fixed; top: 76px; inset-inline-start: 20px; z-index: 120;
       display: flex; flex-direction: column; gap: 8px; pointer-events: none;
     }
     .toast {
@@ -767,6 +768,18 @@
     .text-muted { color: var(--ink-muted); }
     .text-sec { color: var(--ink-secondary); }
     .font-bold { font-weight: 700; }
+
+    /* =========================================================================
+       RTL ICONS & FOCUS-VISIBLE (Constitution: flip directional icons; visible focus)
+       ========================================================================= */
+    [dir="rtl"] svg.lucide-skip-forward,
+    [dir="rtl"] svg.lucide-arrow-right,
+    [dir="rtl"] svg.lucide-chevrons-right,
+    [dir="rtl"] svg.lucide-fast-forward { transform: scaleX(-1); }
+    .chip:focus-visible, .rail-item:focus-visible, .knowledge-row:focus-visible,
+    .list-pill-card:focus-visible, .task-pill-btn:focus-visible, .cmd-item:focus-visible {
+      outline: 2px solid var(--lime); outline-offset: 2px;
+    }
 
     /* =========================================================================
        TEXT OVERFLOW SAFETY (long ids, names, URLs on narrow screens)
@@ -796,7 +809,7 @@
       .content-area { padding: 18px 14px 100px; }
       .sana-bento-grid, .grid-2, .grid-3, .grid-4, .form-grid, .task-pills-grid { grid-template-columns: 1fr; }
       .workspace-stage { padding: 14px; border-radius: 20px; }
-      .floating-hud { right: 12px; bottom: 12px; }
+      .floating-hud { inset-inline-end: 12px; bottom: 12px; }
     }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {

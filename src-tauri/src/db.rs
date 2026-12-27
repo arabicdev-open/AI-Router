@@ -893,6 +893,49 @@ mod tests {
         cleanup_temp_db(&db_path);
     }
 
+    #[tokio::test]
+    async fn sqlite_allows_duplicate_same_model_items_in_one_profile() {
+        let (pool, db_path) = setup_temp_db().await;
+        let prov = sample_provider();
+        upsert_provider(&pool, &prov).await.unwrap();
+        let key = sample_free_key("k-dup", &prov.id);
+        upsert_api_key(&pool, &key).await.unwrap();
+
+        let dup_item = |id: &str| ProfileKeyItem {
+            id: id.into(),
+            provider_id: prov.id.clone(),
+            key_id: key.id.clone(),
+            remote_model_id: "gpt-oss-120b".into(),
+            display_name: "GPT-OSS 120B".into(),
+            capabilities: ModelCapabilities::default(),
+            context_window: 128000,
+            is_enabled: true,
+        };
+        let profile = RoutingProfile {
+            id: "prof-dup".into(),
+            slug: "dupes".into(),
+            title: "تكرار نفس النموذج".into(),
+            filter_tags: vec![],
+            min_context_window: 0,
+            enforce_filter_mode: "off".into(),
+            no_consecutive_prov: false,
+            strict_unique_prov: false,
+            no_training_only: false,
+            ttft_timeout_ms: 8000,
+            ordered_model_ids: vec![],
+            ordered_key_items: vec![dup_item("item-a"), dup_item("item-b"), dup_item("item-c")],
+        };
+        upsert_routing_profile(&pool, &profile).await.expect("upsert_routing_profile");
+
+        let (_p, _k, profiles) = load_full_state(&pool).await.expect("load_full_state");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].ordered_key_items.len(), 3, "duplicate (provider, key, model) items must all persist");
+        assert!(profiles[0].ordered_key_items.iter().all(|i| i.remote_model_id == "gpt-oss-120b"));
+
+        pool.close().await;
+        cleanup_temp_db(&db_path);
+    }
+
     #[test]
     fn backup_json_masks_secrets_when_requested() {
         let payload = BackupPayloadV3 {

@@ -116,26 +116,8 @@ async fn list_virtual_models(
 }
 
 fn resolve_provider_endpoint_and_key(base_url: &str, raw_key: &str) -> Result<(String, String), String> {
-    let mut base = base_url.trim_end_matches('/').to_string();
-    let mut token = raw_key.trim().to_string();
-
-    if base.contains("{ID}") || base.contains("{ACCOUNT_ID}") {
-        if let Some((acct, secret)) = token.split_once(':').or_else(|| token.split_once('|')) {
-            let acct_clean = acct.trim();
-            let secret_clean = secret.trim();
-            if !acct_clean.is_empty() && !secret_clean.is_empty() {
-                base = base
-                    .replace("{ID}", acct_clean)
-                    .replace("{ACCOUNT_ID}", acct_clean);
-                token = secret_clean.to_string();
-            }
-        }
-        if base.contains("{ID}") || base.contains("{ACCOUNT_ID}") {
-            return Err("يتطلب هذا المزوّد إدخال المفتاح بصيغة ACCOUNT_ID:API_TOKEN لاستبدال {ID} في الرابط.".to_string());
-        }
-    }
-
-    Ok((format!("{}/chat/completions", base), token))
+    let (base, token) = crate::discovery::resolve_provider_credentials(base_url, raw_key)?;
+    Ok((format!("{base}/chat/completions"), token))
 }
 
 #[allow(clippy::too_many_arguments)]

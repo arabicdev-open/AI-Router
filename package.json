@@ -7,9 +7,12 @@
     "dev": "tauri dev",
     "build": "tauri build",
     "test": "cargo test --manifest-path src-tauri/Cargo.toml",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "test:ui": "node .uitest/ui.test.cjs"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.2.0"
-  }
+    "@tauri-apps/cli": "^2.2.0",
+    "jsdom": "^31.3.0"
+  },
+  "dependencies": {}
 }

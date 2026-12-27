@@ -1,0 +1,166 @@
+/* UI smoke + behaviour tests for ui/app.js using jsdom (no Tauri runtime). */
+const fs = require("fs");
+const path = require("path");
+const { JSDOM } = require("jsdom");
+
+const ROOT = path.resolve(__dirname, "..");
+const html = fs.readFileSync(path.join(ROOT, "ui", "index.html"), "utf8");
+const appJs = fs.readFileSync(path.join(ROOT, "ui", "app.js"), "utf8");
+
+let passed = 0, failed = 0;
+const failures = [];
+function check(name, cond, extra = "") {
+  if (cond) { passed++; console.log(`  PASS ${name}`); }
+  else { failed++; failures.push(name); console.log(`  FAIL ${name} ${extra}`); }
+}
+
+function boot() {
+  const dom = new JSDOM(html, {
+    url: "http://localhost/",
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+  });
+  const { window } = dom;
+  window.lucide = { createIcons: () => {} }; // stub icon renderer
+  window.HTMLElement.prototype.scrollIntoView = () => {}; // jsdom stub
+  window.eval(appJs + "\n;window.__test = { get state() { return state; }, renderAll, renderModels, renderConnect, renderLists, openListModal, openAddStepModal, openKeyModal, openCommandPalette };");
+  return { dom, window };
+}
+
+function click(window, el) {
+  el.dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true }));
+}
+function input(window, el) {
+  el.dispatchEvent(new window.Event("input", { bubbles: true }));
+}
+
+/* ------------------------------------------------------------------ */
+async function main() {
+  console.log("== boot ==");
+  const { window } = boot();
+  const doc = window.document;
+  const state = window.__test.state;
+
+  check("renderAll rendered home view", doc.getElementById("view-home").innerHTML.length > 500);
+  check("providers catalog loaded (45)", state.providers.length === 45, `got ${state.providers.length}`);
+  check("demo keys loaded", state.keys.length === 9, `got ${state.keys.length}`);
+
+  console.log("== tab rendering ==");
+  for (const tab of ["lists", "models", "providers", "analytics", "connect", "home"]) {
+    state.activeTab = tab;
+    try { window.__test.renderAll(); check(`render ${tab}`, true); }
+    catch (e) { check(`render ${tab}`, false, String(e)); }
+  }
+
+  console.log("== list create modal: capability chips ==");
+  state.activeTab = "lists";
+  window.__test.openListModal();
+  let chips = [...doc.querySelectorAll("#mListCaps [data-cap-pick]")];
+  check("caps chips rendered (11)", chips.length === 11, `got ${chips.length}`);
+  check("default 'text' pressed", chips.find(c => c.dataset.capPick === "text")?.getAttribute("aria-pressed") === "true");
+  click(window, chips.find(c => c.dataset.capPick === "code"));
+  chips = [...doc.querySelectorAll("#mListCaps [data-cap-pick]")];
+  check("chip toggles to pressed", chips.find(c => c.dataset.capPick === "code")?.getAttribute("aria-pressed") === "true");
+  click(window, chips.find(c => c.dataset.capPick === "text"));
+  chips = [...doc.querySelectorAll("#mListCaps [data-cap-pick]")];
+  check("chip toggles back off", chips.find(c => c.dataset.capPick === "text")?.getAttribute("aria-pressed") === "false");
+  doc.getElementById("mListName").value = "قائمة الفحص";
+  doc.getElementById("mListSlug").value = "audit";
+  click(window, doc.getElementById("btnSaveList"));
+  const created = state.lists.find(l => l.slug === "audit");
+  check("list created with selected caps", created && JSON.stringify(created.requiredCaps) === JSON.stringify(["code"]), JSON.stringify(created?.requiredCaps));
+  check("modal closed after save", doc.getElementById("modalRoot").classList.contains("hidden"));
+
+  console.log("== list edit modal: caps editable later ==");
+  window.__test.openListModal(created.id);
+  chips = [...doc.querySelectorAll("#mListCaps [data-cap-pick]")];
+  check("edit modal reflects saved caps", chips.find(c => c.dataset.capPick === "code")?.getAttribute("aria-pressed") === "true");
+  click(window, chips.find(c => c.dataset.capPick === "vision"));
+  click(window, doc.getElementById("btnSaveList"));
+  check("caps updated after edit", JSON.stringify(created.requiredCaps) === JSON.stringify(["code", "vision"]), JSON.stringify(created.requiredCaps));
+
+  console.log("== inline capability chips in list detail ==");
+  state.selectedListId = created.id;
+  state.activeTab = "lists";
+  window.__test.renderAll();
+  const inlineChips = [...doc.querySelectorAll('[data-action="toggle-list-cap"]')];
+  check("inline caps chips rendered", inlineChips.length === 11, `got ${inlineChips.length}`);
+  const visionChip = inlineChips.find(c => c.dataset.cap === "vision");
+  check("inline chip reflects required state", visionChip.getAttribute("aria-pressed") === "true");
+  click(window, visionChip);
+  check("inline toggle removed vision", !created.requiredCaps.includes("vision"), JSON.stringify(created.requiredCaps));
+
+  console.log("== add-step modal: capability filtering + search + duplicates ==");
+  // created list now requires ['code']
+  window.__test.openAddStepModal(created.id);
+  let padds = [...doc.querySelectorAll("[data-padd]")];
+  check("add-step options rendered", padds.length > 0, `got ${paddles(padds)}`);
+  const fluxPresent = padds.some(b => b.dataset.padd.includes("flux-2-dev-cf"));
+  const codePresent = padds.some(b => b.dataset.padd.includes("llama-4-scout-cf") || b.dataset.padd.includes("gpt-oss-120b"));
+  check("non-matching model (flux, image-only) filtered OUT", !fluxPresent);
+  check("matching code model present", codePresent);
+  // search
+  const search = doc.getElementById("mStepSearch");
+  check("search input present in add-step modal", !!search);
+  search.value = "llama";
+  input(window, search);
+  padds = [...doc.querySelectorAll("[data-padd]")];
+  check("search narrows options to llama only", padds.length > 0 && padds.every(b => b.dataset.padd.toLowerCase().includes("llama")), paddles(padds));
+  // add the same model twice (duplicate same provider+key+model)
+  const target = padds[0];
+  const [pid, kid, mid] = target.dataset.padd.split("|");
+  click(window, target);
+  check("first add inserted", created.items.length === 1, `got ${created.items.length}`);
+  window.__test.openAddStepModal(created.id);
+  padds = [...doc.querySelectorAll("[data-padd]")];
+  const again = padds.find(b => b.dataset.padd === `${pid}|${kid}|${mid}`) || padds[0];
+  click(window, again);
+  check("duplicate add allowed (same model twice)", created.items.length === 2, `got ${created.items.length}`);
+
+  console.log("== models library filters ==");
+  state.activeTab = "models";
+  state.filters.modelCaps = ["vision"];
+  window.__test.renderModels();
+  let cards = [...doc.querySelectorAll("#view-models .surface.surface-interactive")];
+  check("vision filter keeps vision models", cards.length > 0);
+  const hasFlux = cards.some(c => c.innerHTML.includes("FLUX"));
+  check("vision filter excludes image-only models", !hasFlux);
+  state.filters.modelCaps = [];
+  state.filters.modelBilling = "free";
+  window.__test.renderModels();
+  cards = [...doc.querySelectorAll("#view-models .surface.surface-interactive")];
+  check("billing filter works (free only)", cards.length > 0 && cards.every(c => c.innerHTML.includes("مجاني")));
+  state.filters.modelBilling = "all";
+
+  console.log("== key modal: invalid key blocked from saving ==");
+  window.__test.openKeyModal("p-groq");
+  doc.getElementById("mKeyName").value = "مفتاح فحص";
+  doc.getElementById("mKeySecret").value = "abc"; // < 6 chars -> invalid in browser fallback
+  click(window, doc.getElementById("btnSaveKey"));
+  await new Promise(r => setTimeout(r, 600));
+  check("invalid key NOT saved", !state.keys.some(k => k.name === "مفتاح فحص"), `keys=${state.keys.length}`);
+  check("modal still open after invalid save attempt", !doc.getElementById("modalRoot").classList.contains("hidden"));
+  // now a valid (>= 6 chars) secret in browser-fallback mode
+  doc.getElementById("mKeySecret").value = "gsk_valid_test_key_12345";
+  click(window, doc.getElementById("btnSaveKey"));
+  await new Promise(r => setTimeout(r, 600));
+  check("valid key saved", state.keys.some(k => k.name === "مفتاح فحص"), `keys=${state.keys.length}`);
+
+  console.log("== modal escape + focus ==");
+  window.__test.openCommandPalette();
+  check("palette open", !doc.getElementById("modalRoot").classList.contains("hidden"));
+  doc.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  check("Escape closes modal", doc.getElementById("modalRoot").classList.contains("hidden"));
+
+  console.log("== connect tab shows real key placeholder (no Tauri) ==");
+  state.activeTab = "connect";
+  window.__test.renderConnect();
+  const connectHtml = doc.getElementById("view-connect").innerHTML;
+  check("no hardcoded 'local-router-key' anywhere", !connectHtml.includes("local-router-key") && !doc.body.innerHTML.includes("local-router-key"));
+
+  console.log(`\n== RESULT: ${passed} passed, ${failed} failed ==`);
+  if (failures.length) { console.log("Failures:\n  - " + failures.join("\n  - ")); process.exit(1); }
+}
+function paddles(padds) { return padds.map(b => b.dataset.padd).join(", "); }
+
+main().catch(e => { console.error("HARNESS ERROR:", e); process.exit(2); });

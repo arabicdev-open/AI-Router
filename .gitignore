@@ -12,3 +12,6 @@ src-tauri/gen/schemas/
 # OS junk
 .DS_Store
 Thumbs.db
+
+# UI test harness dependencies
+.uitest/node_modules/
