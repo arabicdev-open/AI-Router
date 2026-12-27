@@ -23,7 +23,7 @@ function boot() {
   const { window } = dom;
   window.lucide = { createIcons: () => {} }; // stub icon renderer
   window.HTMLElement.prototype.scrollIntoView = () => {}; // jsdom stub
-  window.eval(appJs + "\n;window.__test = { get state() { return state; }, renderAll, renderModels, renderConnect, renderLists, renderAnalytics, openListModal, openAddStepModal, openKeyModal, openCommandPalette, openAliasModal, openBackupModal };");
+  window.eval(appJs + "\n;window.__test = { get state() { return state; }, renderAll, renderModels, renderConnect, renderLists, renderAnalytics, renderProviders, openListModal, openAddStepModal, openKeyModal, openCommandPalette, openAliasModal, openBackupModal, toRustProvider };");
   return { dom, window };
 }
 
@@ -269,6 +269,28 @@ async function main() {
   check("encrypted import without Tauri shows clear error", !doc.getElementById("impErrorBox").classList.contains("hidden") && doc.getElementById("impErrorBox").textContent.includes("مشفّر"));
   doc.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   check("backup modal closed", doc.getElementById("modalRoot").classList.contains("hidden"));
+
+  console.log("== provider protocol selector ==");
+  state.activeTab = "providers";
+  window.__test.renderProviders();
+  const protoBadges = [...doc.querySelectorAll('[data-action="change-protocol"]')];
+  check("protocol badges rendered on provider cards", protoBadges.length >= 5, `got ${protoBadges.length}`);
+  check("default badge says OpenAI", protoBadges.some(b => b.textContent.includes("OpenAI")));
+  // open change-protocol modal for p-google and switch to gemini
+  const gBadge = protoBadges.find(b => b.dataset.providerId === "p-google");
+  click(window, gBadge);
+  check("protocol modal open", !doc.getElementById("modalRoot").classList.contains("hidden"));
+  const sel = doc.getElementById("mProtoSel");
+  check("modal shows current protocol", !!sel);
+  sel.value = "gemini";
+  click(window, doc.getElementById("btnSaveProtocol"));
+  await new Promise(r => setTimeout(r, 100));
+  const google = state.providers.find(p => p.id === "p-google");
+  check("provider protocol switched to gemini", google.protocol === "gemini", google.protocol);
+  check("modal closed after save", doc.getElementById("modalRoot").classList.contains("hidden"));
+  // toRustProvider carries the protocol
+  const rustP = window.__test.toRustProvider(google);
+  check("toRustProvider carries protocol", rustP && rustP.protocol === "gemini", rustP?.protocol);
 
   console.log(`\n== RESULT: ${passed} passed, ${failed} failed ==`);
   if (failures.length) { console.log("Failures:\n  - " + failures.join("\n  - ")); process.exit(1); }

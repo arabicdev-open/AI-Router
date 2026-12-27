@@ -734,6 +734,7 @@ mod tests {
             reset_timezone: "UTC".into(),
             trains_on_free_data: false,
             is_enabled: true,
+            protocol: "openai".into(),
         };
         let mut key = ApiKeyConfig {
             id: "k-brave".into(),
@@ -782,7 +783,7 @@ model_limits: HashMap::new(),
             req_details: "".into(), safe_procedure: "".into(), traps: vec![],
             multi_key_policy: MultiKeyPolicy::Allowed, multi_key_note: "".into(),
             base_url: "https://cf".into(), reset_timezone: "UTC".into(),
-            trains_on_free_data: false, is_enabled: true,
+            trains_on_free_data: false, is_enabled: true, protocol: "openai".into(),
         });
         for idx in 1..=2 {
             state.api_keys.insert(format!("k-cf-{idx}"), ApiKeyConfig {
@@ -826,7 +827,7 @@ model_limits: HashMap::new(),
             req_details: "".into(), safe_procedure: "".into(), traps: vec![],
             multi_key_policy: MultiKeyPolicy::Allowed, multi_key_note: "".into(),
             base_url: "https://cf".into(), reset_timezone: "UTC".into(),
-            trains_on_free_data: false, is_enabled: true,
+            trains_on_free_data: false, is_enabled: true, protocol: "openai".into(),
         });
         for idx in 1..=2 {
             state.api_keys.insert(format!("k-cf-{idx}"), ApiKeyConfig {
@@ -875,7 +876,7 @@ model_limits: HashMap::new(),
             req_details: "".into(), safe_procedure: "".into(), traps: vec![],
             multi_key_policy: MultiKeyPolicy::Allowed, multi_key_note: "".into(),
             base_url: "https://api.openai.com/v1".into(), reset_timezone: "UTC".into(),
-            trains_on_free_data: false, is_enabled: true,
+            trains_on_free_data: false, is_enabled: true, protocol: "openai".into(),
         };
         let mut key = ApiKeyConfig {
             id: "k-paid".into(), provider_id: "p-openai".into(),
@@ -975,7 +976,7 @@ model_limits: HashMap::new(),
             req_details: "".into(), safe_procedure: "".into(), traps: vec![],
             multi_key_policy: MultiKeyPolicy::Allowed, multi_key_note: "".into(),
             base_url: "https://x".into(), reset_timezone: "UTC".into(),
-            trains_on_free_data: false, is_enabled: true,
+            trains_on_free_data: false, is_enabled: true, protocol: "openai".into(),
         });
         state.api_keys.insert("k-x".into(), ApiKeyConfig {
             id: "k-x".into(), provider_id: "p-x".into(), key_name: "X Key".into(),
@@ -1030,7 +1031,7 @@ model_limits: HashMap::new(),
             req_details: "".into(), safe_procedure: "".into(), traps: vec![],
             multi_key_policy: MultiKeyPolicy::Allowed, multi_key_note: "".into(),
             base_url: "https://g".into(), reset_timezone: "UTC".into(),
-            trains_on_free_data: false, is_enabled: true,
+            trains_on_free_data: false, is_enabled: true, protocol: "openai".into(),
         });
         let mut key = ApiKeyConfig {
             id: "k-g".into(), provider_id: "p-g".into(), key_name: "Gemini".into(),
@@ -1097,7 +1098,7 @@ model_limits: HashMap::new(),
             req_details: "".into(), safe_procedure: "".into(), traps: vec![],
             multi_key_policy: MultiKeyPolicy::Allowed, multi_key_note: "".into(),
             base_url: "https://g".into(), reset_timezone: "UTC".into(),
-            trains_on_free_data: false, is_enabled: true,
+            trains_on_free_data: false, is_enabled: true, protocol: "openai".into(),
         });
         state.api_keys.insert("k-g".into(), ApiKeyConfig {
             id: "k-g".into(), provider_id: "p-g".into(), key_name: "Gemini".into(),
@@ -1142,7 +1143,7 @@ model_limits: HashMap::new(),
             req_details: "".into(), safe_procedure: "".into(), traps: vec![],
             multi_key_policy: MultiKeyPolicy::Allowed, multi_key_note: "".into(),
             base_url: "https://api.groq.com/openai/v1".into(), reset_timezone: "UTC".into(),
-            trains_on_free_data: false, is_enabled: true,
+            trains_on_free_data: false, is_enabled: true, protocol: "openai".into(),
         };
         let mut key = ApiKeyConfig {
             id: "k-rpm".into(), provider_id: "p-groq".into(), key_name: "Groq".into(),

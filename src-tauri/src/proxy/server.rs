@@ -1,11 +1,12 @@
 use crate::db;
 use crate::keychain::SecretStore;
 use crate::models::BucketStatus;
+use crate::proxy::media::{self, MediaKind};
 use crate::proxy::ratelimit;
 use crate::proxy::router::{IncomingRequirements, RouterState};
 use axum::{
-    body::Body,
-    extract::State,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -28,11 +29,33 @@ pub struct ProxyContext {
 }
 
 pub fn build_router(ctx: Arc<ProxyContext>) -> Router {
+    // Media uploads (audio files, image edits) can be large.
+    const MEDIA_BODY_LIMIT: usize = 64 * 1024 * 1024;
     Router::new()
         .route("/health", get(health_check))
         .route("/v1/models", get(list_virtual_models))
         .route("/v1/chat/completions", post(chat_completions_proxy))
         .route("/v1/embeddings", post(embeddings_proxy))
+        .route(
+            "/v1/audio/transcriptions",
+            post(audio_transcriptions_proxy).layer(DefaultBodyLimit::max(MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/audio/translations",
+            post(audio_translations_proxy).layer(DefaultBodyLimit::max(MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/audio/speech",
+            post(audio_speech_proxy).layer(DefaultBodyLimit::max(MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/images/generations",
+            post(images_generations_proxy).layer(DefaultBodyLimit::max(MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/images/edits",
+            post(images_edits_proxy).layer(DefaultBodyLimit::max(MEDIA_BODY_LIMIT)),
+        )
         .with_state(ctx)
 }
 
@@ -124,6 +147,336 @@ fn resolve_provider_endpoint_and_key(base_url: &str, raw_key: &str) -> Result<(S
     Ok((format!("{base}/chat/completions"), token))
 }
 
+// ---------------------------------------------------------------------------
+// Media proxy: audio (transcriptions/translations/speech) + images
+// (generations/edits) routed through lists like chat, forwarded to
+// OpenAI-compatible upstreams. Multipart bodies are spliced at the byte
+// level; JSON bodies get the model field rewritten.
+// ---------------------------------------------------------------------------
+
+async fn audio_transcriptions_proxy(
+    State(ctx): State<Arc<ProxyContext>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    media_proxy(ctx, headers, body, MediaKind::Transcription).await
+}
+
+async fn audio_translations_proxy(
+    State(ctx): State<Arc<ProxyContext>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    media_proxy(ctx, headers, body, MediaKind::Translation).await
+}
+
+async fn audio_speech_proxy(
+    State(ctx): State<Arc<ProxyContext>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    media_proxy(ctx, headers, body, MediaKind::Speech).await
+}
+
+async fn images_generations_proxy(
+    State(ctx): State<Arc<ProxyContext>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    media_proxy(ctx, headers, body, MediaKind::ImageGen).await
+}
+
+async fn images_edits_proxy(
+    State(ctx): State<Arc<ProxyContext>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    media_proxy(ctx, headers, body, MediaKind::ImageEdit).await
+}
+
+async fn media_proxy(
+    ctx: Arc<ProxyContext>,
+    headers: HeaderMap,
+    body: Bytes,
+    kind: MediaKind,
+) -> Response {
+    if !check_auth(&headers, &ctx.local_bearer_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Invalid local API token" })),
+        )
+            .into_response();
+    }
+
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+
+    // 1) Extract the incoming model name (list slug or alias).
+    let boundary = if kind.model_in_multipart() {
+        match media::parse_boundary(&content_type) {
+            Some(b) => Some(b),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Missing multipart boundary in content-type" })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+
+    let incoming_model = if kind.model_in_multipart() {
+        media::read_multipart_text_field(&body, boundary.as_deref().unwrap_or(""), "model")
+    } else {
+        serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
+    };
+    let Some(incoming_model) = incoming_model.filter(|m| !m.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "A 'model' field naming the routing list is required" })),
+        )
+            .into_response();
+    };
+
+    let started_at = Instant::now();
+    let client_app_id = extract_app_id(&headers);
+    let req_info = IncomingRequirements {
+        needs_vision: false,
+        needs_tools: false,
+        estimated_tokens: (body.len() / 4) as i64,
+        max_output_tokens: 0,
+        is_embedding: true,
+    };
+
+    // 2) Resolve alias -> list, pick capability-compatible candidates.
+    let (profile_slug, mut keyed_candidates, request_timeout_ms) = {
+        let mut state = ctx.router_state.write().await;
+        let resolved_slug = state
+            .model_aliases
+            .get(&incoming_model)
+            .cloned()
+            .unwrap_or_else(|| incoming_model.clone());
+        let timeout_ms = state
+            .profiles_by_slug
+            .get(&resolved_slug)
+            .map(|p| p.ttft_timeout_ms.clamp(3_000, 300_000))
+            .unwrap_or(120_000);
+        let cands = state.select_keyed_candidates(&resolved_slug, &req_info);
+        (resolved_slug, cands, timeout_ms)
+    };
+    keyed_candidates.retain(|(item, _, _)| kind.item_supports(&item.capabilities));
+
+    if keyed_candidates.is_empty() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": format!(
+                    "No keys with the required capability in list '{}' (need: {})",
+                    profile_slug,
+                    match kind {
+                        MediaKind::Transcription | MediaKind::Translation => "audio_in",
+                        MediaKind::Speech => "audio_out",
+                        MediaKind::ImageGen | MediaKind::ImageEdit => "image_gen",
+                    }
+                )
+            })),
+        )
+            .into_response();
+    }
+
+    let mut last_upstream_error: Option<(u16, String)> = None;
+
+    for (cand_idx, (item, key_cfg, provider)) in keyed_candidates.iter().enumerate() {
+        let (res_tokens, res_cost) = RouterState::request_projection(key_cfg, &req_info);
+        let Ok(api_key) = ctx.secrets.get_secret(&key_cfg.keychain_ref) else {
+            last_upstream_error = Some((500, format!("تعذر قراءة سر المفتاح '{}'", key_cfg.key_name)));
+            let mut state = ctx.router_state.write().await;
+            state.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+            state.release_model_reservation(&key_cfg.id, &item.remote_model_id, res_tokens);
+            continue;
+        };
+
+        // 3) Rebuild the per-candidate body with the remote model name.
+        let upstream_body: Bytes = if let Some(b) = boundary.as_deref() {
+            Bytes::from(media::replace_multipart_text_field(&body, b, "model", &item.remote_model_id).1)
+        } else {
+            match serde_json::from_slice::<Value>(&body) {
+                Ok(mut v) => {
+                    v["model"] = Value::String(item.remote_model_id.clone());
+                    Bytes::from(serde_json::to_vec(&v).unwrap_or_else(|_| body.to_vec()))
+                }
+                Err(_) => body.clone(),
+            }
+        };
+
+        let (base, resolved_token) = match crate::discovery::resolve_provider_credentials(
+            &provider.base_url,
+            &api_key,
+        ) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                last_upstream_error = Some((400, msg));
+                let mut state = ctx.router_state.write().await;
+                state.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+                state.release_model_reservation(&key_cfg.id, &item.remote_model_id, res_tokens);
+                continue;
+            }
+        };
+        let url = format!("{base}{}", kind.path_suffix());
+
+        let resp = ctx
+            .http_client
+            .post(&url)
+            .timeout(std::time::Duration::from_millis(request_timeout_ms))
+            .bearer_auth(&resolved_token)
+            .header(header::CONTENT_TYPE, &content_type)
+            .body(upstream_body)
+            .send()
+            .await;
+
+        match resp {
+            Ok(r) if r.status().is_success() => {
+                let status_u16 = r.status().as_u16();
+                let latency_ms = started_at.elapsed().as_millis() as i64;
+                let upstream_ct = r
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/json")
+                    .to_string();
+
+                // Settle this attempt + the never-tried remainder.
+                {
+                    let mut state = ctx.router_state.write().await;
+                    for later in keyed_candidates.iter().skip(cand_idx) {
+                        let (t, c) = RouterState::request_projection(&later.1, &req_info);
+                        state.release_key_reservation(&later.1.id, t, c);
+                        state.release_model_reservation(&later.1.id, &later.0.remote_model_id, t);
+                    }
+                }
+
+                // Record usage (token counts are best-effort for media).
+                let (rec, updated_key) = {
+                    let mut state = ctx.router_state.write().await;
+                    let r_usage = state.record_usage_and_cost(
+                        &profile_slug,
+                        client_app_id.clone(),
+                        &key_cfg.id,
+                        &item.remote_model_id,
+                        req_info.estimated_tokens,
+                        0,
+                        latency_ms,
+                        status_u16,
+                        cand_idx > 0,
+                        res_tokens,
+                        res_cost,
+                    );
+                    (r_usage, state.api_keys.get(&key_cfg.id).cloned())
+                };
+                {
+                    let pool_guard = ctx.db_pool.read().await;
+                    if let Some(pool) = pool_guard.as_ref() {
+                        if let Some(usage_rec) = rec {
+                            let _ = db::record_usage_ledger(pool, &usage_rec).await;
+                        }
+                        if let Some(uk) = updated_key {
+                            let _ = db::persist_key_usage_counters(pool, &uk).await;
+                        }
+                    }
+                }
+
+                let stream = r.bytes_stream().map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::Other, e)
+                });
+                return Response::builder()
+                    .status(StatusCode::from_u16(status_u16).unwrap_or(StatusCode::OK))
+                    .header(header::CONTENT_TYPE, upstream_ct)
+                    .body(Body::from_stream(stream))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+            Ok(r) => {
+                let code = r.status().as_u16();
+                let rl_hint = ratelimit::cooldown_from_headers(r.headers());
+                let err_body = r.text().await.unwrap_or_default();
+                last_upstream_error = Some((code, err_body.clone()));
+                let updated_err_key = {
+                    let mut state = ctx.router_state.write().await;
+                    state.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+                    state.release_model_reservation(&key_cfg.id, &item.remote_model_id, res_tokens);
+                    if code == 429 {
+                        let hard = rl_hint
+                            .map(|h| h.hard)
+                            .unwrap_or_else(|| err_body.to_lowercase().contains("quota"));
+                        if hard {
+                            if let Some(h) = rl_hint {
+                                state.mark_hard_exhausted_until(&key_cfg.id, h.seconds);
+                            } else {
+                                state.mark_hard_exhausted(&key_cfg.id);
+                            }
+                        } else {
+                            state.mark_soft_cooldown(&key_cfg.id, rl_hint.map(|h| h.seconds).unwrap_or(60));
+                        }
+                    } else if code == 401 || code == 402 || code == 403 {
+                        state.mark_error_disabled(&key_cfg.id);
+                    } else if code >= 500 {
+                        state.mark_soft_cooldown(&key_cfg.id, 45);
+                    }
+                    state.api_keys.get(&key_cfg.id).cloned()
+                };
+                if let Some(uk) = updated_err_key {
+                    let pool_guard = ctx.db_pool.read().await;
+                    if let Some(pool) = pool_guard.as_ref() {
+                        let _ = db::persist_key_usage_counters(pool, &uk).await;
+                    }
+                }
+                if (400..500).contains(&code) && code != 429 && code != 401 && code != 402 && code != 403 {
+                    // A real client error (bad file, bad params): return as-is, no failover.
+                    return (
+                        StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                        [(header::CONTENT_TYPE, "application/json")],
+                        err_body,
+                    )
+                        .into_response();
+                }
+                continue;
+            }
+            Err(e) => {
+                last_upstream_error = Some((504, format!("تعذر الوصول إلى {}: {}", provider.name, e)));
+                let mut state = ctx.router_state.write().await;
+                state.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+                state.release_model_reservation(&key_cfg.id, &item.remote_model_id, res_tokens);
+                state.mark_soft_cooldown(&key_cfg.id, 30);
+                continue;
+            }
+        }
+    }
+
+    // Settle any remaining reservations when the chain is exhausted.
+    {
+        let mut state = ctx.router_state.write().await;
+        for later in keyed_candidates.iter() {
+            let (t, c) = RouterState::request_projection(&later.1, &req_info);
+            state.release_key_reservation(&later.1.id, t, c);
+            state.release_model_reservation(&later.1.id, &later.0.remote_model_id, t);
+        }
+    }
+    let (code, detail) = last_upstream_error
+        .map(|(c, d)| (c, d))
+        .unwrap_or((502, "جميع المرشحين فشلوا".to_string()));
+    (
+        StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+        Json(json!({ "error": { "message": detail, "type": "upstream_failover_exhausted", "profile": profile_slug } })),
+    )
+        .into_response()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_sse_stream_response_with_usage(
     resp: reqwest::Response,
@@ -138,6 +491,7 @@ fn build_sse_stream_response_with_usage(
     failover_triggered: bool,
     res_tokens: i64,
     res_cost_usd: f64,
+    converter: Option<crate::proxy::adapters::StreamConverter>,
 ) -> Response {
     use futures::StreamExt;
 
@@ -150,46 +504,94 @@ fn build_sse_stream_response_with_usage(
         let mut real_prompt: Option<i64> = None;
         let mut real_comp: Option<i64> = None;
         let mut streamed_chars: usize = 0;
+        let mut conv = converter;
 
         while let Some(chunk_res) = upstream.next().await {
             match chunk_res {
                 Ok(bytes) => {
-                    if let Ok(text) = std::str::from_utf8(&bytes) {
-                        line_buf.push_str(text);
-                        while let Some(pos) = line_buf.find('\n') {
-                            let line = line_buf[..pos].trim().to_string();
-                            line_buf.drain(..=pos);
-                            if let Some(data_str) = line.strip_prefix("data:") {
-                                let trimmed = data_str.trim();
-                                if trimmed != "[DONE]" && !trimmed.is_empty() {
-                                    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                                        if let Some(u) = v.get("usage") {
-                                            if let Some(p) = u.get("prompt_tokens").and_then(|x| x.as_i64()) {
-                                                real_prompt = Some(p);
+                    if let Some(c) = conv.as_mut() {
+                        // Converted protocol (Anthropic/Gemini): transform each
+                        // upstream SSE event into OpenAI chunks.
+                        if let Ok(text) = std::str::from_utf8(&bytes) {
+                            line_buf.push_str(text);
+                            while let Some(pos) = line_buf.find('\n') {
+                                let line = line_buf[..pos].trim().to_string();
+                                line_buf.drain(..=pos);
+                                if let Some(data_str) = line.strip_prefix("data:") {
+                                    let trimmed = data_str.trim();
+                                    if !trimmed.is_empty() {
+                                        for out_chunk in c.feed(trimmed) {
+                                            scan_openai_chunk(
+                                                &out_chunk,
+                                                &mut real_prompt,
+                                                &mut real_comp,
+                                                &mut streamed_chars,
+                                            );
+                                            if tx
+                                                .send(Ok(bytes::Bytes::from(format!(
+                                                    "data: {out_chunk}\n\n"
+                                                ))))
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
                                             }
-                                            if let Some(c) = u.get("completion_tokens").and_then(|x| x.as_i64()) {
-                                                real_comp = Some(c);
-                                            }
-                                        }
-                                        if let Some(delta_txt) = v
-                                            .pointer("/choices/0/delta/content")
-                                            .and_then(|x| x.as_str())
-                                        {
-                                            streamed_chars += delta_txt.chars().count();
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                    if tx.send(Ok(bytes)).await.is_err() {
-                        break;
+                    } else {
+                        // OpenAI passthrough: parse for usage, forward raw bytes.
+                        if let Ok(text) = std::str::from_utf8(&bytes) {
+                            line_buf.push_str(text);
+                            while let Some(pos) = line_buf.find('\n') {
+                                let line = line_buf[..pos].trim().to_string();
+                                line_buf.drain(..=pos);
+                                if let Some(data_str) = line.strip_prefix("data:") {
+                                    let trimmed = data_str.trim();
+                                    if trimmed != "[DONE]" && !trimmed.is_empty() {
+                                        scan_openai_chunk(
+                                            trimmed,
+                                            &mut real_prompt,
+                                            &mut real_comp,
+                                            &mut streamed_chars,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if tx.send(Ok(bytes)).await.is_err() {
+                            break;
+                        }
                     }
                 }
                 Err(e) => {
                     let _ = tx.send(Err(std::io::Error::new(std::io::ErrorKind::Other, e))).await;
                     break;
                 }
+            }
+        }
+
+        // Converted streams close with a usage chunk + [DONE].
+        if let Some(c) = conv.as_mut() {
+            for out_chunk in c.finalize() {
+                scan_openai_chunk(
+                    &out_chunk,
+                    &mut real_prompt,
+                    &mut real_comp,
+                    &mut streamed_chars,
+                );
+                let payload = format!("data: {out_chunk}\n\n");
+                if tx.send(Ok(bytes::Bytes::from(payload))).await.is_err() {
+                    break;
+                }
+            }
+            if let Some(p) = c.prompt_tokens {
+                real_prompt = Some(p);
+            }
+            if let Some(cmp) = c.completion_tokens {
+                real_comp = Some(cmp);
             }
         }
 
@@ -237,6 +639,32 @@ fn build_sse_stream_response_with_usage(
         .header("x-accel-buffering", "no")
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Extract usage numbers and streamed char counts from an OpenAI-format chunk.
+fn scan_openai_chunk(
+    chunk: &str,
+    real_prompt: &mut Option<i64>,
+    real_comp: &mut Option<i64>,
+    streamed_chars: &mut usize,
+) {
+    let Ok(v) = serde_json::from_str::<Value>(chunk) else {
+        return;
+    };
+    if let Some(u) = v.get("usage") {
+        if let Some(p) = u.get("prompt_tokens").and_then(|x| x.as_i64()) {
+            *real_prompt = Some(p);
+        }
+        if let Some(c) = u.get("completion_tokens").and_then(|x| x.as_i64()) {
+            *real_comp = Some(c);
+        }
+    }
+    if let Some(delta_txt) = v
+        .pointer("/choices/0/delta/content")
+        .and_then(|x| x.as_str())
+    {
+        *streamed_chars += delta_txt.chars().count();
+    }
 }
 
 fn extract_app_id(headers: &HeaderMap) -> Option<String> {
@@ -362,7 +790,11 @@ async fn chat_completions_proxy(
             if is_stream && payload.get("stream_options").is_none() {
                 payload["stream_options"] = json!({ "include_usage": true });
             }
-            let (endpoint, resolved_token) = match resolve_provider_endpoint_and_key(&provider.base_url, &api_key) {
+            let protocol = crate::proxy::adapters::parse_protocol(&provider.protocol);
+            let (base, resolved_token) = match crate::discovery::resolve_provider_credentials(
+                &provider.base_url,
+                &api_key,
+            ) {
                 Ok(pair) => pair,
                 Err(msg) => {
                     last_upstream_error = Some((400, msg));
@@ -375,15 +807,27 @@ async fn chat_completions_proxy(
                     continue;
                 }
             };
+            let url = format!(
+                "{}{}",
+                base.trim_end_matches('/'),
+                protocol.chat_path(&item.remote_model_id, is_stream)
+            );
+            let upstream_body = protocol.build_request(&payload, &item.remote_model_id);
 
-            let resp = ctx
+            let mut req = ctx
                 .http_client
-                .post(&endpoint)
-                .timeout(std::time::Duration::from_millis(request_timeout_ms))
-                .bearer_auth(&resolved_token)
-                .json(&payload)
-                .send()
-                .await;
+                .post(&url)
+                .timeout(std::time::Duration::from_millis(request_timeout_ms));
+            req = match protocol {
+                crate::proxy::adapters::Protocol::OpenAi => req.bearer_auth(&resolved_token),
+                _ => {
+                    for (h, v) in protocol.auth_headers(&resolved_token) {
+                        req = req.header(h, v);
+                    }
+                    req
+                }
+            };
+            let resp = req.json(&upstream_body).send().await;
 
             match resp {
                 Ok(r) if r.status().is_success() => {
@@ -414,10 +858,22 @@ async fn chat_completions_proxy(
                             failover_triggered,
                             res_tokens,
                             res_cost,
+                            if protocol.needs_conversion() {
+                                Some(crate::proxy::adapters::StreamConverter::new(
+                                    protocol,
+                                    &item.remote_model_id,
+                                ))
+                            } else {
+                                None
+                            },
                         );
                     }
 
-                    let body = r.text().await.unwrap_or_default();
+                    let raw_body = r.text().await.unwrap_or_default();
+                    let body = match protocol.convert_response(&raw_body, &item.remote_model_id) {
+                        Ok(b) => b,
+                        Err(_) => raw_body.clone(),
+                    };
                     let (prompt_tok, comp_tok) = extract_usage_tokens(&body, req_info.estimated_tokens);
                     let (rec, updated_key) = {
                         let mut state = ctx.router_state.write().await;

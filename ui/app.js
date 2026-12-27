@@ -16,6 +16,7 @@
     };
 
 
+    const PROTOCOL_LABELS = { openai: 'OpenAI', anthropic: 'Anthropic أصلي', gemini: 'Gemini أصلي' };
     const PROVIDER_LINKS = {
       'p-google': { url: 'https://aistudio.google.com/docs/pricing', step: 'سجّل بحساب Google ثم اضغط Get API Key وانسخ المفتاح مباشرة.' },
       'p-groq': { url: 'https://console.groq.com/docs/rate-limits', step: 'أنشئ حساباً مجانياً في Groq Console ثم أنشئ مفتاح API من قسم API Keys.' },
@@ -830,6 +831,7 @@
                   <div class="flex-row" style="gap:5px;">
                     <span class="badge ${reqMeta.badge}"><i data-lucide="${reqMeta.icon}" width="11" height="11"></i> ${reqMeta.label}</span>
                     ${p.multiKeyPolicy === 'prohibited' ? `<span class="badge badge-danger" title="${escapeHtml(p.multiKeyNote)}"><i data-lucide="ban" width="11" height="11"></i> مفتاح واحد فقط</span>` : ''}
+                    <button class="badge badge-neutral" style="cursor:pointer;" data-action="change-protocol" data-provider-id="${escapeHtml(p.id)}" title="بروتوكول الاتصال بالمنبع — انقر للتغيير"><i data-lucide="plug" width="11" height="11"></i> ${escapeHtml(PROTOCOL_LABELS[p.protocol || 'openai'] || 'OpenAI')}</button>
                   </div>
                 </div>
 
@@ -1406,6 +1408,7 @@ Model:    ${escapeHtml(l.slug)}</div>
         safe_procedure: p.safeProcedure || '', traps: Array.isArray(p.traps) ? p.traps : [],
         multi_key_policy: p.multiKeyPolicy === 'prohibited' ? 'prohibited' : 'allowed',
         multi_key_note: p.multiKeyNote || '', base_url: p.baseUrl || 'https://api.openai.com/v1',
+        protocol: p.protocol || 'openai',
         reset_timezone: 'UTC', trains_on_free_data: !p.privacyNoTrain, is_enabled: true
       };
     }
@@ -1617,7 +1620,8 @@ Model:    ${escapeHtml(l.slug)}</div>
                   reqType: rp.req_type || 'no_card', reqDetails: rp.req_details || '',
                   safeProcedure: rp.safe_procedure || '', traps: rp.traps || [],
                   multiKeyPolicy: rp.multi_key_policy || 'allowed', multiKeyNote: rp.multi_key_note || '',
-                  baseUrl: rp.base_url || '', privacyNoTrain: !rp.trains_on_free_data, models: []
+                  baseUrl: rp.base_url || '', privacyNoTrain: !rp.trains_on_free_data,
+                  protocol: rp.protocol || 'openai', models: []
                 });
               }
             });
@@ -2015,8 +2019,28 @@ Model:    ${escapeHtml(l.slug)}</div>
       });
     }
 
-    function openAddProviderModal(mode = 'free') {
+    function openProtocolModal(providerId) {
+      const p = getProvider(providerId);
+      if (!p) return;
+      const cur = p.protocol || 'openai';
       openModal(`
+        <div class="modal-header"><h3 class="font-bold">بروتوكول الاتصال — ${escapeHtml(p.name)}</h3><button class="btn btn-ghost btn-icon-sm" data-action="close-modal"><i data-lucide="x" width="16" height="16"></i></button></div>
+        <div class="modal-body">
+          <div class="form-grid">
+            <div class="form-field"><label class="form-label">البروتوكول</label><select class="select" id="mProtoSel">
+              <option value="openai" ${cur === 'openai' ? 'selected' : ''}>متوافق OpenAI (Bearer + /chat/completions)</option>
+              <option value="anthropic" ${cur === 'anthropic' ? 'selected' : ''}>Anthropic أصلي (x-api-key + /v1/messages)</option>
+              <option value="gemini" ${cur === 'gemini' ? 'selected' : ''}>Gemini أصلي (x-goog-api-key + generateContent)</option>
+            </select></div>
+            <div class="form-field"><label class="form-label">Base URL (يُستخدم كما هو مع مسار البروتوكول)</label><input class="input mono" id="mProtoUrl" value="${escapeHtml(p.baseUrl || '')}" /></div>
+          </div>
+          <p class="text-xs text-muted" style="margin-top:10px;">التطبيقات المتصلة تتحدث دائماً بصيغة OpenAI مع البروكسي، وهو يترجم تلقائياً للبروتوكول الأصلي للمزوّد. للبروتوكولات الأصلية يجب أن يشير Base URL إلى جذر واجهة المزوّد (بدون <span class="mono">/v1</span> أو <span class="mono">/openai</span>).</p>
+        </div>
+        <div class="modal-footer"><button class="btn btn-ghost" data-action="close-modal">إلغاء</button><button class="btn btn-primary" id="btnSaveProtocol" data-action="save-protocol" data-provider-id="${escapeHtml(p.id)}">حفظ البروتوكول</button></div>
+      `);
+    }
+
+    function openAddProviderModal(mode = 'free') {      openModal(`
         <div class="modal-header"><h3 class="font-bold">${mode === 'paid' ? 'إضافة مزود مدفوع' : 'إضافة مزوّد جديدة'}</h3><button class="btn btn-ghost btn-icon-sm" data-action="close-modal"><i data-lucide="x" width="16" height="16"></i></button></div>
         <div class="modal-body">
           ${mode === 'paid' ? `<div class="chip-group">${PAID_TEMPLATES.map((t, i) => `<button type="button" class="chip" data-tpl="${i}">${escapeHtml(t.name)}</button>`).join('')}</div>` : ''}
@@ -2024,6 +2048,11 @@ Model:    ${escapeHtml(l.slug)}</div>
             <div class="form-field"><label class="form-label">اسم المزود</label><input class="input" id="mProvName" placeholder="مثلاً: OpenAI Developer" /></div>
             <div class="form-field"><label class="form-label">التصنيف</label><select class="select" id="mProvReq"><option value="paid" ${mode === 'paid' ? 'selected' : ''}>مزود مدفوع</option><option value="no_card" ${mode === 'free' ? 'selected' : ''}>مجاني بدون بطاقة</option><option value="card_required">مجاني ببطاقة (إجراء آمن)</option><option value="custom_terms">شروط مخصصة</option><option value="geo_restricted">مقيّد جغرافياً</option></select></div>
             <div class="form-field full"><label class="form-label">Base URL</label><input class="input mono" id="mProvUrl" placeholder="https://api.example.com/v1" /></div>
+            <div class="form-field"><label class="form-label">بروتوكول المنبع</label><select class="select" id="mProvProtocol">
+              <option value="openai" selected>متوافق OpenAI (الافتراضي)</option>
+              <option value="anthropic">Anthropic أصلي (/v1/messages)</option>
+              <option value="gemini">Gemini أصلي (generateContent)</option>
+            </select></div>
             <div class="form-field full"><label class="form-label">النماذج (بفاصلة)</label><input class="input mono" id="mProvModels" placeholder="model-a, model-b" /></div>
           </div>
         </div>
@@ -2040,7 +2069,7 @@ Model:    ${escapeHtml(l.slug)}</div>
         if (!name) { showToast('يرجى إدخال اسم المزود'); return; }
         const reqType = document.getElementById('mProvReq').value;
         const models = (document.getElementById('mProvModels').value.trim() || 'custom-model').split(',').map(s => s.trim()).filter(Boolean).map(m => ({ id: m.toLowerCase().replace(/\s+/g, '-'), name: m, caps: ['text', 'code'], ctx: '128K' }));
-        const newProv = { id: 'p-c-' + Date.now(), name, category: 'llm', billingMode: reqType === 'paid' ? 'paid' : 'free', reqType, multiKeyPolicy: 'allowed', multiKeyNote: 'يدعم تعدد المفاتيح.', quotaSummary: 'مخصص حسب إعداداتك', reqDetails: 'جهة مضافة بواسطة المستخدم.', safeProcedure: 'توقف صلب تلقائي عند بلوغ الحد المخصص.', traps: [], baseUrl: document.getElementById('mProvUrl').value.trim() || 'https://api.custom.dev/v1', privacyNoTrain: true, models };
+        const newProv = { id: 'p-c-' + Date.now(), name, category: 'llm', billingMode: reqType === 'paid' ? 'paid' : 'free', reqType, multiKeyPolicy: 'allowed', multiKeyNote: 'يدعم تعدد المفاتيح.', quotaSummary: 'مخصص حسب إعداداتك', reqDetails: 'جهة مضافة بواسطة المستخدم.', safeProcedure: 'توقف صلب تلقائي عند بلوغ الحد المخصص.', traps: [], baseUrl: document.getElementById('mProvUrl').value.trim() || 'https://api.custom.dev/v1', protocol: document.getElementById('mProvProtocol')?.value || 'openai', privacyNoTrain: true, models };
         state.providers.unshift(newProv);
         syncProviderToTauri(newProv);
         closeModal(); state.activeTab = 'providers'; renderAll(); showToast(`تمت إضافة «${name}»`);
@@ -2798,6 +2827,20 @@ Model:    ${escapeHtml(l.slug)}</div>
         state.pendingConfirm = null; renderAll(); return showToast('تم حذف القائمة', true);
       }
       if (act === 'open-alias-modal') return openAliasModal();
+      if (act === 'change-protocol') return openProtocolModal(btn.dataset.providerId);
+      if (act === 'save-protocol') {
+        const pid = btn.dataset.providerId;
+        const p = getProvider(pid);
+        if (!p) return closeModal();
+        p.protocol = document.getElementById('mProtoSel')?.value || 'openai';
+        const newUrl = (document.getElementById('mProtoUrl')?.value || '').trim();
+        if (newUrl) p.baseUrl = newUrl;
+        syncProviderToTauri(p);
+        closeModal();
+        renderProviders();
+        if (window.lucide) lucide.createIcons();
+        return showToast(`تم ضبط البروتوكول: ${PROTOCOL_LABELS[p.protocol] || p.protocol}`);
+      }
       if (act === 'save-alias') {
         const alias = (document.getElementById('mAliasName')?.value || '').trim();
         const targetSlug = document.getElementById('mAliasTarget')?.value || '';

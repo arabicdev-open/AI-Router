@@ -36,6 +36,9 @@ pub async fn init_db(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
     let m004 = include_str!("../migrations/004_model_aliases.sql");
     sqlx::raw_sql(m004).execute(&pool).await?;
 
+    let m005 = include_str!("../migrations/005_provider_protocols.sql");
+    sqlx::raw_sql(m005).execute(&pool).await?;
+
     Ok(pool)
 }
 
@@ -129,8 +132,8 @@ pub async fn upsert_provider(pool: &SqlitePool, p: &ProviderDef) -> Result<(), s
         INSERT INTO providers (
             id, name, category, billing_mode, req_type, req_details, safe_procedure,
             traps_json, multi_key_policy, multi_key_note, base_url, reset_timezone,
-            trains_on_free_data, is_enabled, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, datetime('now'))
+            trains_on_free_data, is_enabled, protocol, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, datetime('now'))
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             category = excluded.category,
@@ -145,6 +148,7 @@ pub async fn upsert_provider(pool: &SqlitePool, p: &ProviderDef) -> Result<(), s
             reset_timezone = excluded.reset_timezone,
             trains_on_free_data = excluded.trains_on_free_data,
             is_enabled = excluded.is_enabled,
+            protocol = excluded.protocol,
             updated_at = datetime('now')
         "#,
     )
@@ -162,6 +166,7 @@ pub async fn upsert_provider(pool: &SqlitePool, p: &ProviderDef) -> Result<(), s
     .bind(&p.reset_timezone)
     .bind(if p.trains_on_free_data { 1 } else { 0 })
     .bind(if p.is_enabled { 1 } else { 0 })
+    .bind(&p.protocol)
     .execute(pool)
     .await?;
     Ok(())
@@ -376,6 +381,9 @@ pub async fn load_full_state(
             reset_timezone: r.try_get("reset_timezone")?,
             trains_on_free_data: r.try_get::<i64, _>("trains_on_free_data")? != 0,
             is_enabled: r.try_get::<i64, _>("is_enabled")? != 0,
+            protocol: r
+                .try_get::<String, _>("protocol")
+                .unwrap_or_else(|_| "openai".into()),
         });
     }
 
@@ -1021,6 +1029,7 @@ mod tests {
             reset_timezone: "UTC".into(),
             trains_on_free_data: false,
             is_enabled: true,
+            protocol: "openai".into(),
         }
     }
 

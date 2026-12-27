@@ -60,6 +60,13 @@ pub struct ProviderDef {
     pub reset_timezone: String,
     pub trains_on_free_data: bool,
     pub is_enabled: bool,
+    /// Upstream wire protocol: "openai" (default), "anthropic" or "gemini".
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
+}
+
+fn default_protocol() -> String {
+    "openai".into()
 }
 
 /// Per-model quota inside a single API key. Some providers (e.g. Google Gemini)
