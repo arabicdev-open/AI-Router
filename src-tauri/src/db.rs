@@ -29,6 +29,9 @@ pub async fn init_db(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
     let m002 = include_str!("../migrations/002_multi_key_billing_and_zero_charge.sql");
     sqlx::raw_sql(m002).execute(&pool).await?;
 
+    let m003 = include_str!("../migrations/003_per_model_quotas.sql");
+    sqlx::raw_sql(m003).execute(&pool).await?;
+
     Ok(pool)
 }
 
@@ -182,10 +185,10 @@ pub async fn upsert_api_key(pool: &SqlitePool, key: &ApiKeyConfig) -> Result<(),
             monthly_budget_usd, daily_budget_usd, input_price_per_1m_usd, output_price_per_1m_usd,
             cap_action, status, cooldown_until_utc,
             used_requests_today, used_tokens_today, spent_today_usd, spent_month_usd,
-            last_reset_date, last_reset_month, is_enabled
+            last_reset_date, last_reset_month, is_enabled, model_limits_json
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-            ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
+            ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27
         )
         ON CONFLICT(id) DO UPDATE SET
             provider_id = excluded.provider_id,
@@ -212,7 +215,8 @@ pub async fn upsert_api_key(pool: &SqlitePool, key: &ApiKeyConfig) -> Result<(),
             spent_month_usd = excluded.spent_month_usd,
             last_reset_date = excluded.last_reset_date,
             last_reset_month = excluded.last_reset_month,
-            is_enabled = excluded.is_enabled
+            is_enabled = excluded.is_enabled,
+            model_limits_json = excluded.model_limits_json
         "#,
     )
     .bind(&k.id)
@@ -241,6 +245,9 @@ pub async fn upsert_api_key(pool: &SqlitePool, key: &ApiKeyConfig) -> Result<(),
     .bind(&k.last_reset_date)
     .bind(&k.last_reset_month)
     .bind(if k.is_enabled { 1 } else { 0 })
+    .bind(
+        serde_json::to_string(&k.model_limits).unwrap_or_else(|_| "{}".to_string()),
+    )
     .execute(pool)
     .await?;
     Ok(())
@@ -375,7 +382,8 @@ pub async fn load_full_state(
                tpm_limit, tpd_limit, monthly_budget_usd, daily_budget_usd,
                input_price_per_1m_usd, output_price_per_1m_usd, cap_action, status,
                cooldown_until_utc, used_requests_today, used_tokens_today,
-               spent_today_usd, spent_month_usd, last_reset_date, last_reset_month, is_enabled
+               spent_today_usd, spent_month_usd, last_reset_date, last_reset_month, is_enabled,
+               model_limits_json
         FROM api_keys ORDER BY created_at ASC
         "#,
     )
@@ -411,9 +419,36 @@ pub async fn load_full_state(
             last_reset_date: r.try_get("last_reset_date")?,
             last_reset_month: r.try_get("last_reset_month")?,
             is_enabled: r.try_get::<i64, _>("is_enabled")? != 0,
+            model_limits: serde_json::from_str::<HashMap<String, crate::models::ModelQuota>>(
+                &r.try_get::<String, _>("model_limits_json").unwrap_or_else(|_| "{}".into()),
+            )
+            .unwrap_or_default(),
         };
         cfg.enforce_invariants();
         keys.push(cfg);
+    }
+
+    // Merge live per-model runtime counters/status over the static limits.
+    let model_usage_rows = sqlx::query(
+        r#"
+        SELECT key_id, remote_model_id, status, cooldown_until_utc,
+               used_requests_today, used_tokens_today, last_reset_date
+        FROM api_key_model_usage
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    for r in model_usage_rows {
+        let kid: String = r.try_get("key_id")?;
+        let mid: String = r.try_get("remote_model_id")?;
+        if let Some(key) = keys.iter_mut().find(|k| k.id == kid) {
+            let mq = key.model_limits.entry(mid).or_default();
+            mq.status = str_to_status(r.try_get::<String, _>("status")?.as_str());
+            mq.cooldown_until_utc = r.try_get("cooldown_until_utc")?;
+            mq.used_requests_today = r.try_get("used_requests_today")?;
+            mq.used_tokens_today = r.try_get("used_tokens_today")?;
+            mq.last_reset_date = r.try_get("last_reset_date")?;
+        }
     }
 
     let item_rows = sqlx::query(
@@ -535,6 +570,33 @@ pub async fn persist_key_usage_counters(
     .bind(&key.id)
     .execute(pool)
     .await?;
+
+    // Persist live per-model runtime counters/status (source of truth across restarts).
+    for (model_id, mq) in &key.model_limits {
+        sqlx::query(
+            r#"
+            INSERT INTO api_key_model_usage (
+                key_id, remote_model_id, status, cooldown_until_utc,
+                used_requests_today, used_tokens_today, last_reset_date
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(key_id, remote_model_id) DO UPDATE SET
+                status = excluded.status,
+                cooldown_until_utc = excluded.cooldown_until_utc,
+                used_requests_today = excluded.used_requests_today,
+                used_tokens_today = excluded.used_tokens_today,
+                last_reset_date = excluded.last_reset_date
+            "#,
+        )
+        .bind(&key.id)
+        .bind(model_id)
+        .bind(status_to_str(&mq.status))
+        .bind(&mq.cooldown_until_utc)
+        .bind(mq.used_requests_today)
+        .bind(mq.used_tokens_today)
+        .bind(&mq.last_reset_date)
+        .execute(pool)
+        .await?;
+    }
     Ok(())
 }
 
@@ -741,6 +803,7 @@ mod tests {
             key_name: "Groq Free #1".into(),
             billing_tag: BillingTag::Free,
             keychain_ref: format!("ref-{id}"),
+            model_limits: HashMap::new(),
             secret_masked: "gsk_...9999".into(),
             zero_charge_guard: false, // Must be auto-enforced to true
             zero_charge_hard_stop_pct: 0.95,
@@ -931,6 +994,40 @@ mod tests {
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].ordered_key_items.len(), 3, "duplicate (provider, key, model) items must all persist");
         assert!(profiles[0].ordered_key_items.iter().all(|i| i.remote_model_id == "gpt-oss-120b"));
+
+        pool.close().await;
+        cleanup_temp_db(&db_path);
+    }
+
+    #[tokio::test]
+    async fn sqlite_persists_per_model_limits_and_usage_across_reload() {
+        let (pool, db_path) = setup_temp_db().await;
+        let prov = sample_provider();
+        upsert_provider(&pool, &prov).await.unwrap();
+        let mut key = sample_free_key("k-ml", &prov.id);
+        key.model_limits.insert(
+            "gemini-3.8-flash".into(),
+            crate::models::ModelQuota {
+                rpd_limit: Some(200),
+                tpd_limit: Some(1_000_000),
+                ..crate::models::ModelQuota::default()
+            },
+        );
+        upsert_api_key(&pool, &key).await.unwrap();
+
+        // Simulate live per-model usage + a model-specific cooldown.
+        {
+            let mut live = key.clone();
+            live.model_limits.get_mut("gemini-3.8-flash").unwrap().used_requests_today = 137;
+            live.model_limits.get_mut("gemini-3.8-flash").unwrap().status = BucketStatus::HardExhausted;
+            persist_key_usage_counters(&pool, &live).await.unwrap();
+        }
+
+        let (_p, loaded, _pr) = load_full_state(&pool).await.unwrap();
+        let mq = loaded[0].model_limits.get("gemini-3.8-flash").expect("model limits survive reload");
+        assert_eq!(mq.rpd_limit, Some(200));
+        assert_eq!(mq.used_requests_today, 137, "per-model counters survive reload");
+        assert_eq!(mq.status, BucketStatus::HardExhausted, "per-model cooldown survives reload");
 
         pool.close().await;
         cleanup_temp_db(&db_path);

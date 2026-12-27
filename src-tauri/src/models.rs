@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -32,9 +33,10 @@ pub enum CapAction {
     WarnOnly,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BucketStatus {
+    #[default]
     Healthy,
     SoftCooldown,
     HardExhausted,
@@ -58,6 +60,47 @@ pub struct ProviderDef {
     pub reset_timezone: String,
     pub trains_on_free_data: bool,
     pub is_enabled: bool,
+}
+
+/// Per-model quota inside a single API key. Some providers (e.g. Google Gemini)
+/// grant each model its own separate daily/minute quotas on the same key, so a
+/// key can carry independent limits and independent cooldown state per model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelQuota {
+    #[serde(default)]
+    pub rpm_limit: Option<i64>,
+    #[serde(default)]
+    pub rpd_limit: Option<i64>,
+    #[serde(default)]
+    pub tpm_limit: Option<i64>,
+    #[serde(default)]
+    pub tpd_limit: Option<i64>,
+    #[serde(default)]
+    pub status: BucketStatus,
+    #[serde(default)]
+    pub cooldown_until_utc: Option<String>,
+    #[serde(default)]
+    pub used_requests_today: i64,
+    #[serde(default)]
+    pub used_tokens_today: i64,
+    #[serde(default)]
+    pub last_reset_date: Option<String>,
+}
+
+impl Default for ModelQuota {
+    fn default() -> Self {
+        Self {
+            rpm_limit: None,
+            rpd_limit: None,
+            tpm_limit: None,
+            tpd_limit: None,
+            status: BucketStatus::Healthy,
+            cooldown_until_utc: None,
+            used_requests_today: 0,
+            used_tokens_today: 0,
+            last_reset_date: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +133,10 @@ pub struct ApiKeyConfig {
     pub last_reset_date: Option<String>,
     pub last_reset_month: Option<String>,
     pub is_enabled: bool,
+    /// Optional per-model quota overrides on this key (remote_model_id -> limits).
+    /// Empty means the key-level limits apply to every model.
+    #[serde(default)]
+    pub model_limits: HashMap<String, ModelQuota>,
 }
 
 impl ApiKeyConfig {
@@ -256,6 +303,7 @@ mod tests {
             key_name: "Test Key".into(),
             billing_tag: tag,
             keychain_ref: "ref-test".into(),
+model_limits: HashMap::new(),
             secret_masked: "sk-...1234".into(),
             zero_charge_guard: false,
             zero_charge_hard_stop_pct: 1.5,

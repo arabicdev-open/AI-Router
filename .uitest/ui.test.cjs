@@ -152,6 +152,27 @@ async function main() {
   doc.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   check("Escape closes modal", doc.getElementById("modalRoot").classList.contains("hidden"));
 
+  console.log("== per-model limits editor in key modal ==");
+  window.__test.openKeyModal("p-google");
+  check("model limits section rendered", !!doc.getElementById("modelLimitsRows"));
+  click(window, doc.getElementById("btnAddModelLimit"));
+  let idInput = doc.querySelector('input[data-ml-id]');
+  check("add row creates model input", !!idInput);
+  idInput.value = "gemini-3.8-flash";
+  idInput.dispatchEvent(new window.Event("change", { bubbles: true }));
+  const rpdInput = doc.querySelector('input[data-ml-rpd="gemini-3.8-flash"]');
+  check("renaming row rebinds inputs", !!rpdInput);
+  rpdInput.value = "200";
+  input(window, rpdInput);
+  doc.getElementById("mKeyName").value = "مفتاح قوقل بالحدود";
+  doc.getElementById("mKeySecret").value = "AIzaSy_valid_google_key_12345";
+  click(window, doc.getElementById("btnSaveKey"));
+  await new Promise(r => setTimeout(r, 600));
+  const savedKey = state.keys.find(k => k.name === "مفتاح قوقل بالحدود");
+  check("key saved with per-model limit", savedKey && savedKey.modelLimits && savedKey.modelLimits["gemini-3.8-flash"] && savedKey.modelLimits["gemini-3.8-flash"].rpdLimit === 200, JSON.stringify(savedKey?.modelLimits));
+  const rustShape = savedKey ? (Object.entries(savedKey.modelLimits)) : [];
+  check("exactly one model limit saved", rustShape.length === 1, JSON.stringify(rustShape.map(e => e[0])));
+
   console.log("== connect tab shows real key placeholder (no Tauri) ==");
   state.activeTab = "connect";
   window.__test.renderConnect();

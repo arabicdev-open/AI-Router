@@ -138,7 +138,7 @@ fn build_sse_stream_response_with_usage(
     use futures::StreamExt;
 
     let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::OK);
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
 
     tokio::spawn(async move {
         let mut upstream = resp.bytes_stream();
@@ -333,10 +333,17 @@ async fn chat_completions_proxy(
         for (cand_idx, (item, key_cfg, provider)) in keyed_candidates.iter().enumerate() {
             // Reservation amounts claimed by select_keyed_candidates for this key.
             let (res_tokens, res_cost) = RouterState::request_projection(key_cfg, &req_info);
+            let has_model_limits = key_cfg
+                .model_limits
+                .contains_key(&item.remote_model_id);
             let Ok(api_key) = ctx.secrets.get_secret(&key_cfg.keychain_ref) else {
                 last_upstream_error = Some((500, format!("تعذر قراءة سر المفتاح '{}' من خزنة النظام", key_cfg.key_name)));
                 failover_triggered = true;
-                ctx.router_state.write().await.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+                {
+                    let mut state = ctx.router_state.write().await;
+                    state.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+                    state.release_model_reservation(&key_cfg.id, &item.remote_model_id, res_tokens);
+                }
                 continue;
             };
 
@@ -349,7 +356,11 @@ async fn chat_completions_proxy(
                 Err(msg) => {
                     last_upstream_error = Some((400, msg));
                     failover_triggered = true;
-                    ctx.router_state.write().await.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+                    {
+                        let mut state = ctx.router_state.write().await;
+                        state.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+                        state.release_model_reservation(&key_cfg.id, &item.remote_model_id, res_tokens);
+                    }
                     continue;
                 }
             };
@@ -376,6 +387,7 @@ async fn chat_completions_proxy(
                             for later in keyed_candidates.iter().skip(cand_idx + 1) {
                                 let (t, c) = RouterState::request_projection(&later.1, &req_info);
                                 state.release_key_reservation(&later.1.id, t, c);
+                                state.release_model_reservation(&later.1.id, &later.0.remote_model_id, t);
                             }
                         }
                         return build_sse_stream_response_with_usage(
@@ -414,6 +426,7 @@ async fn chat_completions_proxy(
                         for later in keyed_candidates.iter().skip(cand_idx + 1) {
                             let (t, c) = RouterState::request_projection(&later.1, &req_info);
                             state.release_key_reservation(&later.1.id, t, c);
+                            state.release_model_reservation(&later.1.id, &later.0.remote_model_id, t);
                         }
                         (r_usage, state.api_keys.get(&key_cfg.id).cloned())
                     };
@@ -444,16 +457,39 @@ async fn chat_completions_proxy(
                         let mut state = ctx.router_state.write().await;
                         // This attempt failed: settle its in-flight reservation.
                         state.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+                        state.release_model_reservation(&key_cfg.id, &item.remote_model_id, res_tokens);
+                        if code == 429 {
+                            let hard = err_low.contains("day") || err_low.contains("quota") || err_low.contains("rpd");
+                            // When the user defined per-model limits, a 429 almost
+                            // always exhausts that specific model's quota (e.g.
+                            // one Gemini model's daily quota), not the whole key:
+                            // cool the model only so failover can reuse this key
+                            // with its other models. (Must run before the key
+                            // borrow below to keep the borrow checker happy.)
+                            if has_model_limits {
+                                state.set_model_cooldown(
+                                    &key_cfg.id,
+                                    &item.remote_model_id,
+                                    if hard { BucketStatus::HardExhausted } else { BucketStatus::SoftCooldown },
+                                    if hard { None } else { Some(60) },
+                                );
+                            }
+                        }
                         if let Some(k) = state.api_keys.get_mut(&key_cfg.id) {
                             if code == 429 {
-                                if err_low.contains("day") || err_low.contains("quota") || err_low.contains("rpd") {
+                                let hard = err_low.contains("day") || err_low.contains("quota") || err_low.contains("rpd");
+                                if has_model_limits {
+                                    // The model was cooled above; the key itself stays available.
+                                    Some(k.clone())
+                                } else if hard {
                                     k.status = BucketStatus::HardExhausted;
                                     k.cooldown_until_utc = Some((Utc::now() + Duration::hours(12)).to_rfc3339());
+                                    Some(k.clone())
                                 } else {
                                     k.status = BucketStatus::SoftCooldown;
                                     k.cooldown_until_utc = Some((Utc::now() + Duration::seconds(60)).to_rfc3339());
+                                    Some(k.clone())
                                 }
-                                Some(k.clone())
                             } else if code == 401 || code == 402 || code == 403 {
                                 k.status = BucketStatus::ErrorDisabled;
                                 Some(k.clone())
@@ -481,9 +517,11 @@ async fn chat_completions_proxy(
                     {
                         let mut state = ctx.router_state.write().await;
                         state.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+                        state.release_model_reservation(&key_cfg.id, &item.remote_model_id, res_tokens);
                         for later in keyed_candidates.iter().skip(cand_idx + 1) {
                             let (t, c) = RouterState::request_projection(&later.1, &req_info);
                             state.release_key_reservation(&later.1.id, t, c);
+                            state.release_model_reservation(&later.1.id, &later.0.remote_model_id, t);
                         }
                     }
                     return (
@@ -498,6 +536,7 @@ async fn chat_completions_proxy(
                     failover_triggered = true;
                     let mut state = ctx.router_state.write().await;
                     state.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+                    state.release_model_reservation(&key_cfg.id, &item.remote_model_id, res_tokens);
                     if let Some(k) = state.api_keys.get_mut(&key_cfg.id) {
                         k.status = BucketStatus::SoftCooldown;
                         k.cooldown_until_utc = Some((Utc::now() + Duration::seconds(30)).to_rfc3339());
@@ -722,6 +761,7 @@ async fn embeddings_proxy(
                     for later in keyed_candidates.iter().skip(cand_idx + 1) {
                         let (t, c) = RouterState::request_projection(&later.1, &req_info);
                         state.release_key_reservation(&later.1.id, t, c);
+                        state.release_model_reservation(&later.1.id, &later.0.remote_model_id, t);
                     }
                     (r_usage, state.api_keys.get(&key_cfg.id).cloned())
                 };
@@ -746,12 +786,20 @@ async fn embeddings_proxy(
                 let body = r.text().await.unwrap_or_default();
                 last_error = Some((code, body));
                 failover_triggered = true;
-                ctx.router_state.write().await.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+                {
+                    let mut state = ctx.router_state.write().await;
+                    state.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+                    state.release_model_reservation(&key_cfg.id, &item.remote_model_id, res_tokens);
+                }
             }
             Err(e) => {
                 last_error = Some((504, format!("تعذر الاتصال بمزوّد التضمين {}: {}", provider.name, e)));
                 failover_triggered = true;
-                ctx.router_state.write().await.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+                {
+                    let mut state = ctx.router_state.write().await;
+                    state.release_key_reservation(&key_cfg.id, res_tokens, res_cost);
+                    state.release_model_reservation(&key_cfg.id, &item.remote_model_id, res_tokens);
+                }
             }
         }
     }

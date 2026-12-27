@@ -1,6 +1,6 @@
 use crate::models::{
-    ApiKeyConfig, BillingTag, BucketStatus, CapAction, ModelEntry, ProfileKeyItem, ProviderAccount,
-    ProviderDef, QuotaBucket, RequirementType, RoutingProfile, UsageRecord,
+    ApiKeyConfig, BillingTag, BucketStatus, CapAction, ModelEntry, ProfileKeyItem,
+    ProviderAccount, ProviderDef, QuotaBucket, RequirementType, RoutingProfile, UsageRecord,
 };
 use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
@@ -33,6 +33,10 @@ pub struct RouterState {
     pub rpm_window: HashMap<String, Vec<(DateTime<Utc>, i64)>>,
     /// Outstanding in-flight quota reservations per key_id
     pub reservations: HashMap<String, KeyReservation>,
+    /// Per-(key_id, remote_model_id) in-flight reservations for per-model quotas
+    pub model_reservations: HashMap<(String, String), KeyReservation>,
+    /// Per-(key_id, remote_model_id) rolling 60s window for model-level RPM/TPM
+    pub model_rpm_window: HashMap<(String, String), Vec<(DateTime<Utc>, i64)>>,
 }
 
 #[derive(Debug, Default)]
@@ -51,6 +55,16 @@ pub enum KeyGuardDecision {
     Allow,
     AllowWithWarning(String),
     BlockAndFailover(String),
+}
+
+/// Per-model guard context: which model is being requested on the key plus its
+/// own rolling-window and in-flight reservation snapshots.
+#[derive(Debug, Clone)]
+pub struct ModelGuardContext<'a> {
+    pub remote_model_id: &'a str,
+    pub recent_rpm: i64,
+    pub recent_tpm: i64,
+    pub reserved: KeyReservation,
 }
 
 impl RouterState {
@@ -90,7 +104,7 @@ impl RouterState {
             key.used_requests_today = 0;
             key.used_tokens_today = 0;
             key.spent_today_usd = 0.0;
-            key.last_reset_date = Some(today_local);
+            key.last_reset_date = Some(today_local.clone());
             if matches!(key.status, BucketStatus::HardExhausted | BucketStatus::BudgetCapped) {
                 key.status = BucketStatus::Healthy;
                 key.cooldown_until_utc = None;
@@ -111,6 +125,30 @@ impl RouterState {
                     if now_utc >= until_dt.with_timezone(&Utc) {
                         key.status = BucketStatus::Healthy;
                         key.cooldown_until_utc = None;
+                    }
+                }
+            }
+        }
+
+        // Per-model daily reset + cooldown expiry (each model on this key has its
+        // own quota window, e.g. per-model Gemini daily quotas).
+        for (_mid, mq) in key.model_limits.iter_mut() {
+            if mq.last_reset_date.as_deref() != Some(&today_local) {
+                mq.used_requests_today = 0;
+                mq.used_tokens_today = 0;
+                mq.last_reset_date = Some(today_local.clone());
+                if matches!(mq.status, BucketStatus::HardExhausted | BucketStatus::BudgetCapped) {
+                    mq.status = BucketStatus::Healthy;
+                    mq.cooldown_until_utc = None;
+                }
+            }
+            if matches!(mq.status, BucketStatus::SoftCooldown | BucketStatus::HardExhausted) {
+                if let Some(ref until_str) = mq.cooldown_until_utc {
+                    if let Ok(until_dt) = DateTime::parse_from_rfc3339(until_str) {
+                        if now_utc >= until_dt.with_timezone(&Utc) {
+                            mq.status = BucketStatus::Healthy;
+                            mq.cooldown_until_utc = None;
+                        }
                     }
                 }
             }
@@ -167,6 +205,55 @@ impl RouterState {
         }
     }
 
+    /// Claim a request slot against a specific (key, model) pair's per-model quota.
+    pub fn reserve_model(&mut self, key_id: &str, remote_model_id: &str, tokens: i64) {
+        let res = self
+            .model_reservations
+            .entry((key_id.to_string(), remote_model_id.to_string()))
+            .or_default();
+        res.requests += 1;
+        res.tokens += tokens;
+        let now_ts = Utc::now();
+        let cutoff = now_ts - Duration::seconds(60);
+        let win = self
+            .model_rpm_window
+            .entry((key_id.to_string(), remote_model_id.to_string()))
+            .or_default();
+        win.retain(|(ts, _)| *ts >= cutoff);
+        win.push((now_ts, tokens));
+    }
+
+    /// Settle a per-model in-flight reservation.
+    pub fn release_model_reservation(&mut self, key_id: &str, remote_model_id: &str, tokens: i64) {
+        if let Some(res) = self
+            .model_reservations
+            .get_mut(&(key_id.to_string(), remote_model_id.to_string()))
+        {
+            res.requests = (res.requests - 1).max(0);
+            res.tokens = (res.tokens - tokens).max(0);
+        }
+    }
+
+    /// Apply a cooldown to one model under one key (leaves the key and its other
+    /// models available). Creates the ModelQuota entry if the model had none.
+    pub fn set_model_cooldown(
+        &mut self,
+        key_id: &str,
+        remote_model_id: &str,
+        status: BucketStatus,
+        cooldown_seconds: Option<i64>,
+    ) {
+        if let Some(key) = self.api_keys.get_mut(key_id) {
+            let mq = key
+                .model_limits
+                .entry(remote_model_id.to_string())
+                .or_default();
+            mq.status = status.clone();
+            mq.cooldown_until_utc = cooldown_seconds
+                .map(|s| (Utc::now() + Duration::seconds(s)).to_rfc3339());
+        }
+    }
+
     /// Pre-flight guard enforcing:
     /// 1) Free Keys: Strict $0.00 Zero-Charge Guard (hard-stops before free quota is exceeded,
     ///    using safety margin e.g. 95% on card-required providers so 0 cents are ever charged).
@@ -178,7 +265,15 @@ impl RouterState {
         provider: &ProviderDef,
         req: &IncomingRequirements,
     ) -> KeyGuardDecision {
-        Self::evaluate_key_guard_with_window(key, provider, req, 0, 0, &KeyReservation::default())
+        Self::evaluate_key_guard_with_window(
+            key,
+            provider,
+            req,
+            0,
+            0,
+            &KeyReservation::default(),
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -189,6 +284,7 @@ impl RouterState {
         recent_rpm: i64,
         recent_tpm: i64,
         reserved: &KeyReservation,
+        model_ctx: Option<&ModelGuardContext<'_>>,
     ) -> KeyGuardDecision {
         if !key.is_enabled || !provider.is_enabled {
             return KeyGuardDecision::BlockAndFailover("المفتاح أو المزود معطّل".into());
@@ -288,6 +384,62 @@ impl RouterState {
             }
         }
 
+        // Per-model quota overrides (e.g. Google grants each Gemini model its own
+        // daily quota on the same key). Only applied when the user defined limits
+        // for this specific model on this key.
+        if let Some(ctx) = model_ctx {
+            if let Some(mq) = key.model_limits.get(ctx.remote_model_id) {
+                if !matches!(mq.status, BucketStatus::Healthy) {
+                    return KeyGuardDecision::BlockAndFailover(format!(
+                        "حدود النموذج '{}' غير متاحة حالياً ({:?})",
+                        ctx.remote_model_id, mq.status
+                    ));
+                }
+                let model_safety = safety_factor;
+                if let Some(rpm) = mq.rpm_limit {
+                    let effective = ((rpm as f64) * model_safety).floor().max(1.0) as i64;
+                    if ctx.recent_rpm + 1 > effective {
+                        return KeyGuardDecision::BlockAndFailover(format!(
+                            "بلوغ حد الطلبات/الدقيقة الخاص بالنموذج '{}'",
+                            ctx.remote_model_id
+                        ));
+                    }
+                }
+                if let Some(tpm) = mq.tpm_limit {
+                    let effective = ((tpm as f64) * model_safety).floor().max(1.0) as i64;
+                    let projected_min = ctx.recent_tpm + req.estimated_tokens
+                        + Self::projected_output_tokens(req);
+                    if projected_min > effective {
+                        return KeyGuardDecision::BlockAndFailover(format!(
+                            "بلوغ حد التوكنات/الدقيقة الخاص بالنموذج '{}'",
+                            ctx.remote_model_id
+                        ));
+                    }
+                }
+                if let Some(rpd) = mq.rpd_limit {
+                    let effective = ((rpd as f64) * model_safety).floor().max(1.0) as i64;
+                    if mq.used_requests_today + ctx.reserved.requests + 1 > effective {
+                        return KeyGuardDecision::BlockAndFailover(format!(
+                            "بلوغ السقف اليومي الآمن للنموذج '{}' ($0.00 Guard)",
+                            ctx.remote_model_id
+                        ));
+                    }
+                }
+                if let Some(tpd) = mq.tpd_limit {
+                    let effective = ((tpd as f64) * model_safety).floor().max(1.0) as i64;
+                    let projected = mq.used_tokens_today + ctx.reserved.tokens
+                        + req.estimated_tokens
+                        + Self::projected_output_tokens(req);
+                    if projected > effective {
+                        return KeyGuardDecision::BlockAndFailover(format!(
+                            "بلوغ سقف التوكنات اليومي الآمن للنموذج '{}' ($0.00 Guard)",
+                            ctx.remote_model_id
+                        ));
+                    }
+                }
+            }
+        }
+
         KeyGuardDecision::Allow
     }
 
@@ -355,6 +507,26 @@ impl RouterState {
                 .cloned()
                 .unwrap_or_default();
 
+            // Per-model reservation + rolling window snapshots for the guard.
+            let pair = (item.key_id.clone(), item.remote_model_id.clone());
+            let model_reserved = self
+                .model_reservations
+                .get(&pair)
+                .cloned()
+                .unwrap_or_default();
+            let (model_rpm, model_tpm) = if let Some(win) = self.model_rpm_window.get_mut(&pair) {
+                win.retain(|(ts, _)| *ts >= cutoff);
+                (win.len() as i64, win.iter().map(|(_, t)| *t).sum())
+            } else {
+                (0, 0)
+            };
+            let model_ctx = ModelGuardContext {
+                remote_model_id: &item.remote_model_id,
+                recent_rpm: model_rpm,
+                recent_tpm: model_tpm,
+                reserved: model_reserved,
+            };
+
             match Self::evaluate_key_guard_with_window(
                 &key,
                 &provider,
@@ -362,12 +534,14 @@ impl RouterState {
                 recent_rpm,
                 recent_tpm,
                 &reserved_snapshot,
+                Some(&model_ctx),
             ) {
                 KeyGuardDecision::Allow | KeyGuardDecision::AllowWithWarning(_) => {
                     // Atomically (same write lock as the guard) reserve this request's
                     // footprint so concurrent requests see it in every projection.
                     let (res_tokens, res_cost) = Self::request_projection(&key, req);
                     self.reserve_key(&item.key_id, res_tokens, res_cost);
+                    self.reserve_model(&item.key_id, &item.remote_model_id, res_tokens);
                     last_provider_id = Some(item.provider_id.clone());
                     seen_providers.insert(item.provider_id.clone());
                     results.push((item.clone(), key, provider));
@@ -402,6 +576,12 @@ impl RouterState {
 
         key.used_requests_today += 1;
         key.used_tokens_today += prompt_tokens + completion_tokens;
+        // Per-model counters (only tracked when the user defined per-model limits
+        // for this model, or a model-specific cooldown entry exists).
+        if let Some(mq) = key.model_limits.get_mut(remote_model_id) {
+            mq.used_requests_today += 1;
+            mq.used_tokens_today += prompt_tokens + completion_tokens;
+        }
 
         let (computed_cost_usd, estimated_saved_usd) = if key.billing_tag == BillingTag::Free {
             // Reference blended market rate (~$1.50 / 1M tokens) to estimate user savings on Free tier
@@ -433,6 +613,7 @@ impl RouterState {
         // Settle the selection-time reservation: actual usage is now committed.
         // (The request was already counted in rpm_window at reservation time.)
         self.release_key_reservation(key_id, res_tokens, res_cost_usd);
+        self.release_model_reservation(key_id, remote_model_id, res_tokens);
         Some(rec)
     }
 
@@ -519,7 +700,7 @@ impl RouterState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ModelCapabilities, MultiKeyPolicy};
+    use crate::models::{ModelCapabilities, ModelQuota, MultiKeyPolicy};
 
     #[test]
     fn free_card_required_key_hard_stops_at_95_percent_with_zero_charge() {
@@ -545,6 +726,7 @@ mod tests {
             key_name: "Brave Free".into(),
             billing_tag: BillingTag::Free,
             keychain_ref: "ref-1".into(),
+model_limits: HashMap::new(),
             secret_masked: "bsa...1".into(),
             zero_charge_guard: false, // Will be forced to true by enforce_invariants()
             zero_charge_hard_stop_pct: 0.95,
@@ -592,6 +774,7 @@ mod tests {
                 id: format!("k-cf-{idx}"), provider_id: "p-cf".into(),
                 key_name: format!("CF Key #{idx}"), billing_tag: BillingTag::Free,
                 keychain_ref: format!("ref-cf-{idx}"), secret_masked: "cf...".into(),
+model_limits: HashMap::new(),
                 zero_charge_guard: true, zero_charge_hard_stop_pct: 1.0,
                 rpm_limit: Some(60), rpd_limit: Some(100), tpm_limit: None, tpd_limit: None,
                 monthly_budget_usd: 0.0, daily_budget_usd: 0.0,
@@ -635,6 +818,7 @@ mod tests {
                 id: format!("k-cf-{idx}"), provider_id: "p-cf".into(),
                 key_name: format!("CF Key #{idx}"), billing_tag: BillingTag::Free,
                 keychain_ref: format!("ref-cf-{idx}"), secret_masked: "cf...".into(),
+model_limits: HashMap::new(),
                 zero_charge_guard: true, zero_charge_hard_stop_pct: 1.0,
                 rpm_limit: Some(60), rpd_limit: Some(100), tpm_limit: None, tpd_limit: None,
                 monthly_budget_usd: 0.0, daily_budget_usd: 0.0,
@@ -682,6 +866,7 @@ mod tests {
             id: "k-paid".into(), provider_id: "p-openai".into(),
             key_name: "Paid Key".into(), billing_tag: BillingTag::Paid,
             keychain_ref: "ref-paid".into(), secret_masked: "sk-...".into(),
+model_limits: HashMap::new(),
             zero_charge_guard: false, zero_charge_hard_stop_pct: 1.0,
             rpm_limit: None, rpd_limit: None, tpm_limit: None, tpd_limit: None,
             monthly_budget_usd: 10.0, daily_budget_usd: 1.0,
@@ -707,6 +892,7 @@ mod tests {
         state.api_keys.insert("k-free".into(), ApiKeyConfig {
             id: "k-free".into(), provider_id: "p-1".into(), key_name: "Free".into(),
             billing_tag: BillingTag::Free, keychain_ref: "r1".into(), secret_masked: "".into(),
+model_limits: HashMap::new(),
             zero_charge_guard: true, zero_charge_hard_stop_pct: 0.95,
             rpm_limit: None, rpd_limit: None, tpm_limit: None, tpd_limit: None,
             monthly_budget_usd: 0.0, daily_budget_usd: 0.0,
@@ -719,6 +905,7 @@ mod tests {
         state.api_keys.insert("k-paid".into(), ApiKeyConfig {
             id: "k-paid".into(), provider_id: "p-2".into(), key_name: "Paid".into(),
             billing_tag: BillingTag::Paid, keychain_ref: "r2".into(), secret_masked: "".into(),
+model_limits: HashMap::new(),
             zero_charge_guard: false, zero_charge_hard_stop_pct: 1.0,
             rpm_limit: None, rpd_limit: None, tpm_limit: None, tpd_limit: None,
             monthly_budget_usd: 50.0, daily_budget_usd: 10.0,
@@ -745,6 +932,7 @@ mod tests {
         state.api_keys.insert("k-rst".into(), ApiKeyConfig {
             id: "k-rst".into(), provider_id: "p-1".into(), key_name: "Resettable".into(),
             billing_tag: BillingTag::Free, keychain_ref: "r".into(), secret_masked: "".into(),
+model_limits: HashMap::new(),
             zero_charge_guard: true, zero_charge_hard_stop_pct: 0.95,
             rpm_limit: None, rpd_limit: Some(100), tpm_limit: None, tpd_limit: None,
             monthly_budget_usd: 0.0, daily_budget_usd: 0.0,
@@ -777,6 +965,7 @@ mod tests {
         state.api_keys.insert("k-x".into(), ApiKeyConfig {
             id: "k-x".into(), provider_id: "p-x".into(), key_name: "X Key".into(),
             billing_tag: BillingTag::Free, keychain_ref: "r".into(), secret_masked: "".into(),
+model_limits: HashMap::new(),
             zero_charge_guard: true, zero_charge_hard_stop_pct: 1.0,
             rpm_limit: None, rpd_limit: Some(2), tpm_limit: None, tpd_limit: None,
             monthly_budget_usd: 0.0, daily_budget_usd: 0.0,
@@ -817,6 +1006,120 @@ mod tests {
     }
 
     #[test]
+    fn per_model_rpd_blocks_only_that_model_same_key() {
+        let mut state = RouterState::default();
+        let now_str = Utc::now().format("%Y-%m-%d").to_string();
+        state.providers.insert("p-g".into(), ProviderDef {
+            id: "p-g".into(), name: "Google".into(), category: "llm".into(),
+            billing_mode: BillingTag::Free, req_type: RequirementType::NoCard,
+            req_details: "".into(), safe_procedure: "".into(), traps: vec![],
+            multi_key_policy: MultiKeyPolicy::Allowed, multi_key_note: "".into(),
+            base_url: "https://g".into(), reset_timezone: "UTC".into(),
+            trains_on_free_data: false, is_enabled: true,
+        });
+        let mut key = ApiKeyConfig {
+            id: "k-g".into(), provider_id: "p-g".into(), key_name: "Gemini".into(),
+            billing_tag: BillingTag::Free, keychain_ref: "r".into(), secret_masked: "".into(),
+            zero_charge_guard: true, zero_charge_hard_stop_pct: 1.0,
+            rpm_limit: None, rpd_limit: Some(1000), tpm_limit: None, tpd_limit: None,
+            monthly_budget_usd: 0.0, daily_budget_usd: 0.0,
+            input_price_per_1m_usd: 0.0, output_price_per_1m_usd: 0.0,
+            cap_action: CapAction::StopAndFailover, status: BucketStatus::Healthy,
+            cooldown_until_utc: None, used_requests_today: 0, used_tokens_today: 0,
+            spent_today_usd: 0.0, spent_month_usd: 0.0,
+            last_reset_date: Some(now_str.clone()), last_reset_month: None, is_enabled: true,
+            model_limits: HashMap::from([(
+                "gemini-flash".to_string(),
+                ModelQuota {
+                    rpd_limit: Some(1),
+                    last_reset_date: Some(now_str.clone()),
+                    ..ModelQuota::default()
+                },
+            )]),
+        };
+        // Second model on the same key has no per-model limits (key-level only).
+        key.model_limits.insert("gemini-pro".to_string(), ModelQuota {
+            last_reset_date: Some(now_str.clone()),
+            ..ModelQuota::default()
+        });
+        state.api_keys.insert("k-g".into(), key);
+        state.profiles_by_slug.insert("multi".into(), RoutingProfile {
+            id: "l-m".into(), slug: "multi".into(), title: "Multi".into(),
+            filter_tags: vec![], min_context_window: 0, enforce_filter_mode: "off".into(),
+            no_consecutive_prov: false, strict_unique_prov: false, no_training_only: false,
+            ttft_timeout_ms: 10000, ordered_model_ids: vec![],
+            ordered_key_items: vec![
+                ProfileKeyItem { id: "i1".into(), provider_id: "p-g".into(), key_id: "k-g".into(), remote_model_id: "gemini-flash".into(), display_name: "Flash".into(), capabilities: ModelCapabilities::default(), context_window: 32000, is_enabled: true },
+                ProfileKeyItem { id: "i2".into(), provider_id: "p-g".into(), key_id: "k-g".into(), remote_model_id: "gemini-pro".into(), display_name: "Pro".into(), capabilities: ModelCapabilities::default(), context_window: 32000, is_enabled: true },
+            ],
+        });
+
+        // Both models selectable initially.
+        let cands = state.select_keyed_candidates("multi", &IncomingRequirements::default());
+        assert_eq!(cands.len(), 2);
+
+        // Complete one request on gemini-flash (RPD=1): its per-model quota fills.
+        state
+            .record_usage_and_cost("multi", None, "k-g", "gemini-flash", 100, 50, 40, 200, false, 200, 0.0)
+            .unwrap();
+
+        // gemini-flash must now be excluded while gemini-pro stays available
+        // on the very same key.
+        let cands = state.select_keyed_candidates("multi", &IncomingRequirements::default());
+        assert_eq!(cands.len(), 1, "only the exhausted model must drop out");
+        assert_eq!(cands[0].0.remote_model_id, "gemini-pro");
+        let mq = &state.api_keys["k-g"].model_limits["gemini-flash"];
+        assert_eq!(mq.used_requests_today, 1);
+    }
+
+    #[test]
+    fn model_cooldown_leaves_other_models_and_key_available() {
+        let mut state = RouterState::default();
+        let now_str = Utc::now().format("%Y-%m-%d").to_string();
+        state.providers.insert("p-g".into(), ProviderDef {
+            id: "p-g".into(), name: "Google".into(), category: "llm".into(),
+            billing_mode: BillingTag::Free, req_type: RequirementType::NoCard,
+            req_details: "".into(), safe_procedure: "".into(), traps: vec![],
+            multi_key_policy: MultiKeyPolicy::Allowed, multi_key_note: "".into(),
+            base_url: "https://g".into(), reset_timezone: "UTC".into(),
+            trains_on_free_data: false, is_enabled: true,
+        });
+        state.api_keys.insert("k-g".into(), ApiKeyConfig {
+            id: "k-g".into(), provider_id: "p-g".into(), key_name: "Gemini".into(),
+            billing_tag: BillingTag::Free, keychain_ref: "r".into(), secret_masked: "".into(),
+            zero_charge_guard: true, zero_charge_hard_stop_pct: 1.0,
+            rpm_limit: None, rpd_limit: Some(100), tpm_limit: None, tpd_limit: None,
+            monthly_budget_usd: 0.0, daily_budget_usd: 0.0,
+            input_price_per_1m_usd: 0.0, output_price_per_1m_usd: 0.0,
+            cap_action: CapAction::StopAndFailover, status: BucketStatus::Healthy,
+            cooldown_until_utc: None, used_requests_today: 0, used_tokens_today: 0,
+            spent_today_usd: 0.0, spent_month_usd: 0.0,
+            last_reset_date: Some(now_str.clone()), last_reset_month: None, is_enabled: true,
+            model_limits: HashMap::from([(
+                "gemini-flash".to_string(),
+                ModelQuota { last_reset_date: Some(now_str.clone()), ..ModelQuota::default() },
+            )]),
+        });
+        state.profiles_by_slug.insert("multi".into(), RoutingProfile {
+            id: "l-m".into(), slug: "multi".into(), title: "Multi".into(),
+            filter_tags: vec![], min_context_window: 0, enforce_filter_mode: "off".into(),
+            no_consecutive_prov: false, strict_unique_prov: false, no_training_only: false,
+            ttft_timeout_ms: 10000, ordered_model_ids: vec![],
+            ordered_key_items: vec![
+                ProfileKeyItem { id: "i1".into(), provider_id: "p-g".into(), key_id: "k-g".into(), remote_model_id: "gemini-flash".into(), display_name: "Flash".into(), capabilities: ModelCapabilities::default(), context_window: 32000, is_enabled: true },
+                ProfileKeyItem { id: "i2".into(), provider_id: "p-g".into(), key_id: "k-g".into(), remote_model_id: "gemini-pro".into(), display_name: "Pro".into(), capabilities: ModelCapabilities::default(), context_window: 32000, is_enabled: true },
+            ],
+        });
+
+        // A model-specific 429 cools only gemini-flash.
+        state.set_model_cooldown("k-g", "gemini-flash", BucketStatus::HardExhausted, None);
+        let cands = state.select_keyed_candidates("multi", &IncomingRequirements::default());
+        assert_eq!(cands.len(), 1, "cooled model drops, sibling model on same key survives");
+        assert_eq!(cands[0].0.remote_model_id, "gemini-pro");
+        assert_eq!(state.api_keys["k-g"].status, BucketStatus::Healthy, "the key itself stays healthy");
+    }
+
+    #[test]
     fn free_key_enforces_rpm_tpm_window_and_zero_charge_flag() {
         let prov = ProviderDef {
             id: "p-groq".into(), name: "Groq".into(), category: "llm".into(),
@@ -829,6 +1132,7 @@ mod tests {
         let mut key = ApiKeyConfig {
             id: "k-rpm".into(), provider_id: "p-groq".into(), key_name: "Groq".into(),
             billing_tag: BillingTag::Free, keychain_ref: "r".into(), secret_masked: "".into(),
+model_limits: HashMap::new(),
             zero_charge_guard: false, zero_charge_hard_stop_pct: 0.95,
             rpm_limit: Some(2), rpd_limit: Some(100), tpm_limit: Some(1000), tpd_limit: Some(50000),
             monthly_budget_usd: 0.0, daily_budget_usd: 0.0,
@@ -846,13 +1150,13 @@ mod tests {
         key.zero_charge_guard = true;
         // 2 requests already in window hits rpm_limit=2
         assert!(matches!(
-            RouterState::evaluate_key_guard_with_window(&key, &prov, &IncomingRequirements::default(), 2, 100, &KeyReservation::default()),
+            RouterState::evaluate_key_guard_with_window(&key, &prov, &IncomingRequirements::default(), 2, 100, &KeyReservation::default(), None),
             KeyGuardDecision::BlockAndFailover(_)
         ));
         // 900 tokens + 200 incoming exceeds tpm_limit=1000
         let big_req = IncomingRequirements { estimated_tokens: 200, ..Default::default() };
         assert!(matches!(
-            RouterState::evaluate_key_guard_with_window(&key, &prov, &big_req, 1, 900, &KeyReservation::default()),
+            RouterState::evaluate_key_guard_with_window(&key, &prov, &big_req, 1, 900, &KeyReservation::default(), None),
             KeyGuardDecision::BlockAndFailover(_)
         ));
     }

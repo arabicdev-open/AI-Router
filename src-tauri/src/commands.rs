@@ -275,9 +275,10 @@ pub async fn install_app_update(app: tauri::AppHandle) -> Result<String, String>
             .download_and_install(|_chunk_len, _content_len| {}, || {})
             .await
             .map_err(|e| format!("فشل تنزيل أو تثبيت التحديث: {}", e))?;
+        let _msg = format!("تم تثبيت الإصدار {} بنجاح.", ver);
         app.restart();
         #[allow(unreachable_code)]
-        Ok(format!("تم تثبيت الإصدار {} بنجاح.", ver))
+        Ok(_msg)
     } else {
         Ok("لا يوجد تحديث جديد للتثبيت.".to_string())
     }

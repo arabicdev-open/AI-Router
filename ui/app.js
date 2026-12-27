@@ -825,6 +825,7 @@
                         ${k.billingType === 'paid' ? `<span class="badge badge-neutral mono">${formatUsd(k.spentUsd)}/${formatUsd(k.monthlyBudgetUsd)}</span>` : '<span class="badge badge-neutral">$0 مضمون</span>'}
                       </div>
                       <div class="text-xs text-muted mono">${escapeHtml(k.secretMasked)} · TPM ${formatNum(k.tpmLimit)} · ${getKeyUsagePct(k)}%</div>
+                      ${Object.entries(k.modelLimits || {}).filter(([, m]) => m.rpdLimit || m.tpdLimit || m.rpmLimit || m.tpmLimit).map(([mid, m]) => `<div class="text-xs text-muted mono" style="margin-top:3px;opacity:0.9;"><i data-lucide="layers" width="10" height="10"></i> ${escapeHtml(mid)} · ${m.usedRpd || 0}/${m.rpdLimit || '∞'} يومياً${m.status && m.status !== 'healthy' ? ' · ⚠ ' + escapeHtml(m.status) : ''}</div>`).join('')}
                     </div>
                     <div class="flex-row" style="gap:4px;">
                       <button class="btn btn-xs" data-action="open-edit-key" data-key-id="${escapeHtml(k.id)}"><i data-lucide="settings-2" width="12" height="12"></i> الحدود</button>
@@ -1271,7 +1272,13 @@ Model:    ${escapeHtml(l.slug)}</div>
         cooldown_until_utc: null,
         used_requests_today: k.usedRpd || 0, used_tokens_today: k.usedTokens || 0,
         spent_today_usd: isFree ? 0 : (k.spentUsd || 0), spent_month_usd: isFree ? 0 : (k.spentUsd || 0),
-        last_reset_date: null, last_reset_month: null, is_enabled: true
+        last_reset_date: null, last_reset_month: null, is_enabled: true,
+        model_limits: Object.fromEntries(Object.entries(k.modelLimits || {}).map(([mid, m]) => [mid, {
+          rpm_limit: m.rpmLimit ?? null,
+          rpd_limit: m.rpdLimit ?? null,
+          tpm_limit: m.tpmLimit ?? null,
+          tpd_limit: m.tpdLimit ?? null
+        }]))
       };
     }
 
@@ -1369,7 +1376,16 @@ Model:    ${escapeHtml(l.slug)}</div>
         inputPricePer1M: rk.input_price_per_1m_usd || 0, outputPricePer1M: rk.output_price_per_1m_usd || 0,
         capAction: rk.cap_action || 'stop_and_failover',
         resetLabel: rk.billing_tag === 'free' ? 'يومي ($0 مضمون)' : 'شهري',
-        latencyMs: 240
+        latencyMs: 240,
+        modelLimits: Object.fromEntries(Object.entries(rk.model_limits || {}).map(([mid, m]) => [mid, {
+          rpmLimit: m.rpm_limit ?? null,
+          rpdLimit: m.rpd_limit ?? null,
+          tpmLimit: m.tpm_limit ?? null,
+          tpdLimit: m.tpd_limit ?? null,
+          status: m.status || 'healthy',
+          usedRpd: m.used_requests_today || 0,
+          usedTokens: m.used_tokens_today || 0
+        }]))
       };
     }
 
@@ -1611,6 +1627,16 @@ Model:    ${escapeHtml(l.slug)}</div>
             <div class="form-field"><label class="form-label">حد التوكنات/دقيقة (TPM)</label><input class="input mono" type="number" id="mKeyTpm" value="${ex?.tpmLimit ?? 50000}" /></div>
           </div>
           <div id="freeGuardBox" class="safe-strip ${defBill === 'paid' ? 'hidden' : ''}"><i data-lucide="shield-check" width="16" height="16" style="flex-shrink:0;"></i><span>حماية $0.00 مفعّلة: يتوقف المفتاح المجاني تلقائياً قبل استنفاد الحصة ولا يُخصم أي سنت.</span></div>
+          <div class="stack-sm" id="modelLimitsBox" style="background:var(--bg-rail);border:1px solid var(--border-hairline);padding:12px;border-radius:var(--r-md);">
+            <div class="flex-between">
+              <div>
+                <div class="font-bold text-xs">حدود خاصة لكل نموذج (اختياري)</div>
+                <div class="text-xs text-muted">بعض المزودين (مثل قوقل) تمنح كل نموذج حصة يومية منفصلة على نفس المفتاح — حدّدها هنا ليُفحص كل نموذج ويتوقف ويُبدَّل باستقلالية.</div>
+              </div>
+              <button type="button" class="btn btn-xs btn-primary" id="btnAddModelLimit"><i data-lucide="plus" width="12" height="12"></i> حد لنموذج</button>
+            </div>
+            <div class="stack-xs" id="modelLimitsRows"></div>
+          </div>
           <div id="paidControlsBox" class="stack-sm ${defBill === 'free' ? 'hidden' : ''}" style="background:var(--paid-soft);border:1px solid var(--paid-border);padding:12px;border-radius:var(--r-md);">
             <div class="font-bold text-xs" style="color:var(--paid-text);">إدارة حدود المفتاح المدفوع</div>
             <div class="form-grid">
@@ -1628,6 +1654,69 @@ Model:    ${escapeHtml(l.slug)}</div>
       const verifyBtn = document.getElementById('btnVerifyKeyNow');
       const verifyBox = document.getElementById('keyVerifyBox');
       const saveBtn = document.getElementById('btnSaveKey');
+
+      // --- Per-model limits editor -------------------------------------------
+      // tempLimits: { [modelId]: { rpmLimit, rpdLimit, tpmLimit, tpdLimit } }
+      const tempLimits = {};
+      Object.entries(ex?.modelLimits || {}).forEach(([mid, m]) => {
+        if (m.rpmLimit || m.rpdLimit || m.tpmLimit || m.tpdLimit) {
+          tempLimits[mid] = { rpmLimit: m.rpmLimit, rpdLimit: m.rpdLimit, tpmLimit: m.tpmLimit, tpdLimit: m.tpdLimit };
+        }
+      });
+      const limitsRows = document.getElementById('modelLimitsRows');
+      function drawModelLimits() {
+        const entries = Object.entries(tempLimits);
+        limitsRows.innerHTML = entries.length ? entries.map(([mid, m]) => `
+          <div class="key-item" data-ml-row="${escapeHtml(mid)}">
+            <div class="flex-row" style="gap:6px;flex:1;min-width:0;">
+              <input class="input mono" style="flex:1;" data-ml-id="${escapeHtml(mid)}" value="${escapeHtml(mid)} placeholder="gemini-3.8-flash" />
+              <input class="input mono" style="width:86px;" type="number" min="1" data-ml-rpd="${escapeHtml(mid)}" value="${m.rpdLimit ?? ''}" placeholder="RPD" title="حد الطلبات اليومي لهذا النموذج" />
+              <input class="input mono" style="width:86px;" type="number" min="1000" data-ml-tpd="${escapeHtml(mid)}" value="${m.tpdLimit ?? ''}" placeholder="TPD" title="حد التوكنات اليومي لهذا النموذج" />
+              <input class="input mono" style="width:86px;" type="number" min="1" data-ml-rpm="${escapeHtml(mid)}" value="${m.rpmLimit ?? ''}" placeholder="RPM" title="حد الطلبات/دقيقة لهذا النموذج" />
+            </div>
+            <button type="button" class="btn btn-icon-sm btn-danger" data-ml-remove="${escapeHtml(mid)}" title="إزالة"><i data-lucide="trash-2" width="12" height="12"></i></button>
+          </div>
+        `).join('') : `<div class="text-xs text-muted">لا توجد حدود نموذجية — تُطبق حدود المفتاح على كل النماذج.</div>`;
+        if (window.lucide) lucide.createIcons();
+        limitsRows.querySelectorAll('[data-ml-remove]').forEach(b => b.addEventListener('click', () => {
+          delete tempLimits[b.dataset.mlRemove];
+          drawModelLimits();
+        }));
+        limitsRows.querySelectorAll('[data-ml-id]').forEach(inp => inp.addEventListener('change', () => {
+          const oldId = inp.dataset.mlId;
+          const newId = inp.value.trim();
+          if (!newId || newId === oldId) return;
+          const cur = tempLimits[oldId] || { rpmLimit: null, rpdLimit: null, tpmLimit: null, tpdLimit: null };
+          delete tempLimits[oldId];
+          tempLimits[newId] = cur;
+          drawModelLimits();
+        }));
+        limitsRows.querySelectorAll('[data-ml-rpd]').forEach(inp => inp.addEventListener('input', () => {
+          const id = inp.dataset.mlRpd;
+          if (!tempLimits[id]) return;
+          tempLimits[id].rpdLimit = inp.value ? Number(inp.value) : null;
+        }));
+        limitsRows.querySelectorAll('[data-ml-tpd]').forEach(inp => inp.addEventListener('input', () => {
+          const id = inp.dataset.mlTpd;
+          if (!tempLimits[id]) return;
+          tempLimits[id].tpdLimit = inp.value ? Number(inp.value) : null;
+        }));
+        limitsRows.querySelectorAll('[data-ml-rpm]').forEach(inp => inp.addEventListener('input', () => {
+          const id = inp.dataset.mlRpm;
+          if (!tempLimits[id]) return;
+          tempLimits[id].rpmLimit = inp.value ? Number(inp.value) : null;
+        }));
+      }
+      drawModelLimits();
+      document.getElementById('btnAddModelLimit').addEventListener('click', () => {
+        let n = 1;
+        while (tempLimits[`model-${n}`]) n++;
+        tempLimits[`model-${n}`] = { rpmLimit: null, rpdLimit: null, tpmLimit: null, tpdLimit: null };
+        drawModelLimits();
+        const first = limitsRows.querySelector('input[data-ml-id]');
+        if (first) first.focus();
+      });
+      // -----------------------------------------------------------------------
 
       billSel.addEventListener('change', () => {
         const isPaid = billSel.value === 'paid';
@@ -1711,8 +1800,16 @@ Model:    ${escapeHtml(l.slug)}</div>
         const capAction = billingType === 'paid' ? document.getElementById('mKeyCapAction').value : 'stop_and_failover';
         const measuredLatency = lastVerify?.latency_ms || ex?.latencyMs || 260;
 
+        // Collect per-model limits (drop placeholder rows with nothing set).
+        const modelLimits = {};
+        Object.entries(tempLimits).forEach(([mid, m]) => {
+          if (mid && !mid.startsWith('model-') && (m.rpdLimit || m.tpdLimit || m.rpmLimit || m.tpmLimit)) {
+            modelLimits[mid] = m;
+          }
+        });
+
         if (ex) {
-          Object.assign(ex, { name, billingType, secretMasked, rpdLimit, tpmLimit, monthlyBudgetUsd, dailyBudgetUsd, inputPricePer1M, outputPricePer1M, capAction, zeroChargeGuard: billingType === 'free', latencyMs: measuredLatency });
+          Object.assign(ex, { name, billingType, secretMasked, rpdLimit, tpmLimit, monthlyBudgetUsd, dailyBudgetUsd, inputPricePer1M, outputPricePer1M, capAction, zeroChargeGuard: billingType === 'free', latencyMs: measuredLatency, modelLimits });
           syncKeyToTauri(ex, rawSec);
           showToast('تم تحديث المفتاح');
         } else {
@@ -1722,7 +1819,8 @@ Model:    ${escapeHtml(l.slug)}</div>
             zeroChargeGuard: billingType === 'free', rpmLimit: 30, tpmLimit, rpdLimit, usedRpd: 0, usedTokens: 0,
             monthlyBudgetUsd, dailyBudgetUsd, spentUsd: 0, inputPricePer1M, outputPricePer1M, capAction,
             resetLabel: billingType === 'paid' ? `شهري ($${monthlyBudgetUsd})` : 'يومي ($0)',
-            latencyMs: measuredLatency
+            latencyMs: measuredLatency,
+            modelLimits
           };
           state.keys.push(addedKey);
           syncKeyToTauri(addedKey, rawSec);
