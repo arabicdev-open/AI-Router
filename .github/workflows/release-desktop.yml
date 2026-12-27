@@ -72,6 +72,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
+      - name: Install frontend dependencies (Tauri CLI)
+        run: npm install --no-audit --no-fund
+
       - name: Build Native Tauri v2 Installers (.exe/.msi, .dmg, .AppImage/.deb)
         uses: tauri-apps/tauri-action@fce9c6108b31ea247710505d3aaaa893ee6768d4 # v0, pinned by SHA
         env:
