@@ -339,7 +339,7 @@
       }).join('') : `<div class="text-xs text-muted">أضف قائمة ذكية ثانية لتوزيع المهام تلقائياً.</div>`;
 
       // Provider Knowledge Rows (Card 3 — echoing Sana's Assistant Knowledge panel)
-      const reqColors = { no_card: '#D4FF00', card_required: '#38BDF8', custom_terms: '#F59E0B', geo_restricted: '#FB7185' };
+      const reqColors = { no_card: '#3ECF8E', card_required: '#38BDF8', custom_terms: '#F59E0B', geo_restricted: '#FB7185' };
       const knowledgeRowsHtml = ['no_card', 'card_required', 'custom_terms', 'geo_restricted'].map(rt => {
         const count = state.providers.filter(p => p.reqType === rt).length;
         const meta = REQ_TYPES[rt];
@@ -615,8 +615,8 @@
 
             <div class="flex-between" style="background:var(--bg-rail);border:1px solid var(--border-hairline);padding:10px 13px;border-radius:var(--r-md);">
               <div class="flex-row">
-                <span class="text-xs font-bold text-muted">القدرات:</span>
-                ${current.requiredCaps.length ? current.requiredCaps.map(c => `<span class="badge badge-neutral">${CAPABILITIES[c]?.label || c}</span>`).join('') : '<span class="text-xs text-muted">الكل</span>'}
+                <span class="text-xs font-bold text-muted">القدرات المطلوبة (انقر للتعديل):</span>
+                ${Object.entries(CAPABILITIES).map(([ck, cv]) => `<button type="button" class="chip" style="padding:3px 10px;font-size:11px;" aria-pressed="${(current.requiredCaps || []).includes(ck)}" data-action="toggle-list-cap" data-list-id="${escapeHtml(current.id)}" data-cap="${ck}" title="تبديل اشتراط «${cv.label}» لهذه القائمة"><i data-lucide="${cv.icon}" width="11" height="11"></i><span>${cv.label}</span></button>`).join('')}
               </div>
               <label class="flex-row text-xs text-sec" style="cursor:pointer;">
                 <input type="checkbox" ${current.noConsecutiveProvider ? 'checked' : ''} data-action="toggle-list-diversity" data-list-id="${escapeHtml(current.id)}" />
@@ -931,7 +931,7 @@
           type: 'bar',
           data: {
             labels: filteredKeys.map(k => k.name.slice(0, 16)),
-            datasets: [{ label: 'K Tokens', data: filteredKeys.map(k => Math.round((k.usedTokens * mult) / 1000)), backgroundColor: filteredKeys.map(k => k.billingType === 'free' ? (isDark ? '#D4FF00' : '#15803D') : '#F59E0B'), borderRadius: 7 }]
+            datasets: [{ label: 'K Tokens', data: filteredKeys.map(k => Math.round((k.usedTokens * mult) / 1000)), backgroundColor: filteredKeys.map(k => k.billingType === 'free' ? (isDark ? '#3ECF8E' : '#059669') : '#F59E0B'), borderRadius: 7 }]
           },
           options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { ticks: { color: txt, font: { size: 11 } }, grid: { display: false } }, y: { ticks: { color: txt, font: { size: 11 } }, grid: { color: grid } } } }
         });
@@ -942,7 +942,7 @@
           type: 'doughnut',
           data: {
             labels: state.connectedApps.map(a => a.name),
-            datasets: [{ data: state.connectedApps.map(a => Math.round(a.requests * mult)), backgroundColor: [isDark ? '#D4FF00' : '#15803D', isDark ? '#F7F7F5' : '#18181B', '#F59E0B', '#FB7185'], borderWidth: 0 }]
+            datasets: [{ data: state.connectedApps.map(a => Math.round(a.requests * mult)), backgroundColor: [isDark ? '#3ECF8E' : '#059669', isDark ? '#F7F7F5' : '#18181B', '#F59E0B', '#FB7185'], borderWidth: 0 }]
           },
           options: { responsive: true, maintainAspectRatio: false, cutout: '66%', plugins: { legend: { position: 'bottom', labels: { color: txt, font: { size: 11 } } } } }
         });
@@ -1093,7 +1093,8 @@ Model:    ${escapeHtml(l.slug)}</div>
 
     function openListModal(listId = null) {
       const ex = listId ? state.lists.find(l => l.id === listId) : null;
-      const selCaps = ex ? ex.requiredCaps : ['text'];
+      // Mutable selection state kept in a Set so chips always render from it.
+      const selCaps = new Set(ex && Array.isArray(ex.requiredCaps) ? ex.requiredCaps : ['text']);
       openModal(`
         <div class="modal-header"><h3 class="font-bold">${ex ? 'تعديل القائمة' : 'إنشاء قائمة جديدة'}</h3><button class="btn btn-ghost btn-icon-sm" data-action="close-modal"><i data-lucide="x" width="16" height="16"></i></button></div>
         <div class="modal-body">
@@ -1101,20 +1102,35 @@ Model:    ${escapeHtml(l.slug)}</div>
             <div class="form-field"><label class="form-label">اسم القائمة</label><input class="input" id="mListName" value="${escapeHtml(ex?.name || '')}" placeholder="مثلاً: البرمجة اليومية" /></div>
             <div class="form-field"><label class="form-label">الاسم المختصر للربط</label><input class="input mono" id="mListSlug" value="${escapeHtml(ex?.slug || '')}" placeholder="coding-pro" /></div>
             <div class="form-field full"><label class="form-label">الوصف</label><input class="input" id="mListDesc" value="${escapeHtml(ex?.desc || '')}" placeholder="وصف مختصر لاستخدام القائمة" /></div>
-            <div class="form-field full"><label class="form-label">القدرات المطلوبة</label><div class="chip-group" id="mListCaps">${Object.entries(CAPABILITIES).map(([k, v]) => `<button type="button" class="chip" aria-pressed="${selCaps.includes(k)}" data-cap-pick="${k}">${v.label}</button>`).join('')}</div></div>
+            <div class="form-field full">
+              <label class="form-label">القدرات المطلوبة (تُرشّح النماذج المطابقة عند الإضافة — وقابلة للتعديل لاحقاً من صفحة القائمة)</label>
+              <div class="chip-group" id="mListCaps"></div>
+            </div>
           </div>
         </div>
         <div class="modal-footer"><button class="btn" data-action="close-modal">إلغاء</button><button class="btn btn-primary" id="btnSaveList">${ex ? 'حفظ' : 'إنشاء'}</button></div>
       `);
-      document.querySelectorAll('#mListCaps [data-cap-pick]').forEach(b => b.addEventListener('click', () => b.setAttribute('aria-pressed', b.getAttribute('aria-pressed') === 'true' ? 'false' : 'true')));
+      const capsWrap = document.getElementById('mListCaps');
+      function drawCaps() {
+        capsWrap.innerHTML = Object.entries(CAPABILITIES).map(([k, v]) =>
+          `<button type="button" class="chip" aria-pressed="${selCaps.has(k)}" data-cap-pick="${k}"><i data-lucide="${v.icon}" width="13" height="13"></i><span>${v.label}</span></button>`
+        ).join('');
+        if (window.lucide) lucide.createIcons();
+        capsWrap.querySelectorAll('[data-cap-pick]').forEach(b => b.addEventListener('click', () => {
+          const cap = b.dataset.capPick;
+          if (selCaps.has(cap)) selCaps.delete(cap); else selCaps.add(cap);
+          drawCaps();
+        }));
+      }
+      drawCaps();
       document.getElementById('btnSaveList').addEventListener('click', () => {
         const name = document.getElementById('mListName').value.trim();
         if (!name) { showToast('يرجى إدخال اسم القائمة'); return; }
         const slug = (document.getElementById('mListSlug').value.trim() || name.toLowerCase().replace(/\s+/g, '-')).replace(/[^a-z0-9-_]/gi, '') || 'list';
         const desc = document.getElementById('mListDesc').value.trim();
-        const caps = Array.from(document.querySelectorAll('#mListCaps [aria-pressed="true"]')).map(b => b.dataset.capPick);
-        if (ex) { Object.assign(ex, { name, slug, desc, requiredCaps: caps }); syncListToTauri(ex); showToast('تم تحديث القائمة'); }
-        else { const id = 'list-' + Date.now(); const nl = { id, name, slug, desc, requiredCaps: caps, privacyOnly: false, noConsecutiveProvider: false, activeIndex: 0, failovers: 0, items: [] }; state.lists.push(nl); syncListToTauri(nl); state.selectedListId = id; state.activeTab = 'lists'; showToast(`تم إنشاء «${name}»`); }
+        const caps = Array.from(selCaps);
+        if (ex) { Object.assign(ex, { name, slug, desc, requiredCaps: caps }); syncListToTauri(ex).catch(() => {}); showToast('تم تحديث القائمة'); }
+        else { const id = 'list-' + Date.now(); const nl = { id, name, slug, desc, requiredCaps: caps, privacyOnly: false, noConsecutiveProvider: false, activeIndex: 0, failovers: 0, items: [] }; state.lists.push(nl); syncListToTauri(nl).catch(() => {}); state.selectedListId = id; state.activeTab = 'lists'; showToast(`تم إنشاء «${name}»`); }
         closeModal(); renderAll();
       });
     }
@@ -1123,22 +1139,53 @@ Model:    ${escapeHtml(l.slug)}</div>
       const list = state.lists.find(l => l.id === listId);
       if (!list) return;
       let pickBill = 'all';
+      let search = '';
+      const reqCaps = Array.isArray(list.requiredCaps) ? list.requiredCaps : [];
+      const modelMatchesRequiredCaps = (m) =>
+        !reqCaps.length || reqCaps.every(c => (m.caps || []).includes(c));
       function draw() {
         const opts = [];
-        state.keys.forEach(k => { if (pickBill !== 'all' && k.billingType !== pickBill) return; const p = getProvider(k.providerId); if (!p) return; p.models.forEach(m => opts.push({ p, k, m })); });
+        state.keys.forEach(k => {
+          if (pickBill !== 'all' && k.billingType !== pickBill) return;
+          const p = getProvider(k.providerId);
+          if (!p) return;
+          p.models.forEach(m => { if (modelMatchesRequiredCaps(m)) opts.push({ p, k, m }); });
+        });
+        const q = search.trim().toLowerCase();
+        const visible = q
+          ? opts.filter(o =>
+              o.m.name.toLowerCase().includes(q) ||
+              o.m.id.toLowerCase().includes(q) ||
+              o.p.name.toLowerCase().includes(q) ||
+              o.k.name.toLowerCase().includes(q))
+          : opts;
         openModal(`
           <div class="modal-header"><h3 class="font-bold">إضافة نموذج ومفتاح إلى «${escapeHtml(list.name)}»</h3><button class="btn btn-ghost btn-icon-sm" data-action="close-modal"><i data-lucide="x" width="16" height="16"></i></button></div>
           <div class="modal-body">
-            <div class="chip-group">
-              <button class="chip" aria-pressed="${pickBill === 'all'}" data-pb="all">الكل</button>
-              <button class="chip" aria-pressed="${pickBill === 'free'}" data-pb="free">مجاني فقط</button>
-              <button class="chip" aria-pressed="${pickBill === 'paid'}" data-pb="paid">مدفوع فقط</button>
+            <div class="search-wrap">
+              <i data-lucide="search" width="15" height="15"></i>
+              <input class="input" id="mStepSearch" placeholder="ابحث باسم النموذج أو المزود أو المفتاح..." value="${escapeHtml(search)}" />
+            </div>
+            <div class="flex-row">
+              <div class="chip-group">
+                <button class="chip" aria-pressed="${pickBill === 'all'}" data-pb="all">الكل</button>
+                <button class="chip" aria-pressed="${pickBill === 'free'}" data-pb="free">مجاني فقط</button>
+                <button class="chip" aria-pressed="${pickBill === 'paid'}" data-pb="paid">مدفوع فقط</button>
+              </div>
+              ${reqCaps.length ? `<span class="text-xs text-sec">مُرشّح حسب قدرات القائمة: ${reqCaps.map(c => `<span class="badge badge-neutral">${CAPABILITIES[c]?.label || c}</span>`).join('')}</span>` : '<span class="text-xs text-muted">لا قدرات مطلوبة — تظهر كل النماذج</span>'}
             </div>
             <div class="stack-xs" style="max-height:360px;overflow-y:auto;">
-              ${opts.map(o => `<div class="key-item"><div><div class="flex-row" style="gap:6px;"><span class="font-bold text-sm">${escapeHtml(o.m.name)}</span><span class="badge ${o.k.billingType === 'free' ? 'badge-free' : 'badge-paid'}">${o.k.billingType === 'free' ? 'مجاني' : 'مدفوع'}</span></div><div class="text-xs text-muted">${escapeHtml(o.p.name)} · ${escapeHtml(o.k.name)}</div></div><button class="btn btn-xs btn-primary" data-padd="${escapeHtml(o.p.id)}|${escapeHtml(o.k.id)}|${escapeHtml(o.m.id)}">إضافة</button></div>`).join('')}
+              ${visible.length ? visible.map(o => `<div class="key-item"><div><div class="flex-row" style="gap:6px;"><span class="font-bold text-sm">${escapeHtml(o.m.name)}</span><span class="badge ${o.k.billingType === 'free' ? 'badge-free' : 'badge-paid'}">${o.k.billingType === 'free' ? 'مجاني' : 'مدفوع'}</span></div><div class="text-xs text-muted">${escapeHtml(o.p.name)} · ${escapeHtml(o.k.name)}</div></div><button class="btn btn-xs btn-primary" data-padd="${escapeHtml(o.p.id)}|${escapeHtml(o.k.id)}|${escapeHtml(o.m.id)}">إضافة</button></div>`).join('') : `<div class="trap-strip">${q ? 'لا توجد نماذج مطابقة لبحثك.' : `لا توجد نماذج مطابقة للقدرات المطلوبة (${reqCaps.map(c => CAPABILITIES[c]?.label || c).join('، ')}). عدّل القدرات من صفحة القائمة أو أضف مفاتيحاً لمزوّدين تدعمها.`}</div>`}
             </div>
           </div>
         `);
+        const searchInput = document.getElementById('mStepSearch');
+        searchInput.addEventListener('input', e => {
+          search = e.target.value;
+          draw();
+          const n = document.getElementById('mStepSearch');
+          if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); }
+        });
         document.querySelectorAll('[data-pb]').forEach(b => b.addEventListener('click', () => { pickBill = b.dataset.pb; draw(); }));
         document.querySelectorAll('[data-padd]').forEach(b => b.addEventListener('click', () => {
           const [providerId, keyId, modelId] = b.dataset.padd.split('|');
@@ -1530,7 +1577,6 @@ Model:    ${escapeHtml(l.slug)}</div>
       const showWarn = !ex && prov && prov.multiKeyPolicy === 'prohibited' && getKeysForProvider(prov.id).length >= 1;
       const defBill = ex ? ex.billingType : (prov && prov.billingMode === 'paid' ? 'paid' : 'free');
       let lastVerify = null;
-      let allowInvalidSave = false;
 
       openModal(`
         <div class="modal-header"><h3 class="font-bold">${ex ? 'تخصيص وإدارة حدود المفتاح' : 'إضافة مفتاح API جديد'}</h3><button class="btn btn-ghost btn-icon-sm" data-action="close-modal"><i data-lucide="x" width="16" height="16"></i></button></div>
@@ -1578,8 +1624,12 @@ Model:    ${escapeHtml(l.slug)}</div>
 
       document.getElementById('mKeySecret').addEventListener('input', () => {
         lastVerify = null;
-        allowInvalidSave = false;
         saveBtn.textContent = 'فحص وحفظ';
+      });
+
+      // Changing the provider invalidates any previous verification result.
+      document.getElementById('mKeyProv').addEventListener('change', () => {
+        lastVerify = null;
       });
 
       async function runKeyVerify() {
@@ -1590,6 +1640,7 @@ Model:    ${escapeHtml(l.slug)}</div>
         verifyBox.classList.remove('hidden');
         verifyBox.innerHTML = `<div class="trap-strip" style="background:var(--accent-soft);border-color:var(--accent-border);color:var(--ink-primary);">جاري الاتصال بنقطة <span class="mono">/v1/models</span> وفحص صلاحية المفتاح...</div>`;
         lastVerify = await verifyAndDiscoverModelsBridge(selectedProv, rawSec);
+        lastVerify = { ...lastVerify, verifiedSecret: rawSec };
         verifyBox.innerHTML = renderVerifyResultHtml(lastVerify);
         verifyBtn.disabled = false;
         saveBtn.disabled = false;
@@ -1602,16 +1653,37 @@ Model:    ${escapeHtml(l.slug)}</div>
         const name = document.getElementById('mKeyName').value.trim();
         if (!name) { showToast('يرجى تسمية المفتاح'); return; }
         const rawSec = document.getElementById('mKeySecret').value.trim();
-        if (!ex && !lastVerify && rawSec) {
-          const res = await runKeyVerify();
-          if (!res.ok && res.status === 'invalid_key' && !allowInvalidSave) {
-            allowInvalidSave = true;
-            saveBtn.textContent = 'حفظ رغم التنبيه';
+        // A secret that still carries the masked placeholder ("...") means
+        // "keep the existing secret" when editing — nothing to verify.
+        const secretUnchanged = !rawSec || rawSec.includes('...');
+
+        if (!ex && !rawSec) {
+          showToast('الصق مفتاح API أولاً ثم افحصه قبل الحفظ');
+          return;
+        }
+
+        // Strict gate: a real secret may only be saved after a successful live
+        // verification of that exact secret (invalid keys are never stored).
+        if (!secretUnchanged) {
+          if (!lastVerify || lastVerify.verifiedSecret !== rawSec) {
+            const res = await runKeyVerify();
+            if (!res.ok) {
+              showToast(res.status === 'invalid_key'
+                ? 'المفتاح غير صالح — لن يُحفظ. صحّحه ثم أعد الفحص.'
+                : 'تعذر التحقق من المفتاح — لن يُحفظ. تحقق من الاتصال وأعد الفحص.', 'error');
+              return;
+            }
+          } else if (!lastVerify.ok) {
+            showToast('المفتاح الحالي لم يجتز الفحص — صحّحه وأعد الفحص قبل الحفظ.', 'error');
             return;
           }
         }
+
         const billingType = billSel.value;
-        const secretMasked = rawSec ? (rawSec.length > 10 ? rawSec.slice(0, 6) + '...' + rawSec.slice(-4) : rawSec) : 'key_demo...99X';
+        // Keep the existing mask when the secret is unchanged; never store a fake one.
+        const secretMasked = secretUnchanged
+          ? (ex ? ex.secretMasked : '')
+          : (rawSec.length > 10 ? rawSec.slice(0, 6) + '...' + rawSec.slice(-4) : rawSec);
         const rpdLimit = Math.max(1, Number(document.getElementById('mKeyRpd').value) || 500);
         const tpmLimit = Math.max(1000, Number(document.getElementById('mKeyTpm').value) || 50000);
         const monthlyBudgetUsd = billingType === 'paid' ? Math.max(0.5, Number(document.getElementById('mKeyMonthUsd').value) || 20) : 0;
@@ -1835,11 +1907,22 @@ Model:    ${escapeHtml(l.slug)}</div>
             vBox.innerHTML = `<div class="trap-strip" style="background:var(--accent-soft);border-color:var(--accent-border);color:var(--ink-primary);">جاري فحص صلاحية المفتاح وجلب النماذج المتاحة...</div>`;
 
             lastVerifyRes = await verifyAndDiscoverModelsBridge(prov, rawEnteredSecret);
-            if (!lastVerifyRes.ok && lastVerifyRes.status === 'invalid_key') {
+            if (hasTauriInvoke() && !rawEnteredSecret) {
               vBox.innerHTML = renderVerifyResultHtml(lastVerifyRes);
               btn.disabled = false;
               btn.innerHTML = 'إعادة الفحص والحفظ <i data-lucide="arrow-left" width="14" height="14"></i>';
               if (window.lucide) lucide.createIcons();
+              showToast('الصق مفتاح API من لوحة المزوّد أولاً — لا يمكن الحفظ بمفتاح فارغ داخل تطبيق سطح المكتب.', 'error');
+              return;
+            }
+            if (!lastVerifyRes.ok && rawEnteredSecret) {
+              vBox.innerHTML = renderVerifyResultHtml(lastVerifyRes);
+              btn.disabled = false;
+              btn.innerHTML = 'إعادة الفحص والحفظ <i data-lucide="arrow-left" width="14" height="14"></i>';
+              if (window.lucide) lucide.createIcons();
+              showToast(lastVerifyRes.status === 'invalid_key'
+                ? 'المفتاح غير صالح — لن يُحفظ. صحّحه ثم أعد الفحص.'
+                : 'تعذر التحقق من المفتاح — لن يُحفظ. تحقق من الاتصال وأعد المحاولة.', 'error');
               return;
             }
 
@@ -2317,6 +2400,20 @@ Model:    ${escapeHtml(l.slug)}</div>
       if (act === 'toggle-hud') { state.floatingCollapsed = !state.floatingCollapsed; return renderAll(); }
       if (act === 'open-list') { state.selectedListId = btn.dataset.listId; state.activeTab = 'lists'; return renderAll(); }
       if (act === 'select-list') { state.selectedListId = btn.dataset.listId; state.pendingConfirm = null; return renderAll(); }
+      if (act === 'toggle-list-cap') {
+        const l = state.lists.find(x => x.id === btn.dataset.listId);
+        const cap = btn.dataset.cap;
+        if (l) {
+          l.requiredCaps = Array.isArray(l.requiredCaps) ? l.requiredCaps : [];
+          if (l.requiredCaps.includes(cap)) l.requiredCaps = l.requiredCaps.filter(x => x !== cap);
+          else l.requiredCaps.push(cap);
+          syncListToTauri(l).catch(() => {});
+          renderLists();
+          if (window.lucide) lucide.createIcons();
+          showToast(`${CAPABILITIES[cap]?.label || cap}: ${l.requiredCaps.includes(cap) ? 'أصبحت مطلوبة' : 'لم تعد مطلوبة'}`);
+        }
+        return;
+      }
       if (act === 'open-list-modal') return openListModal(btn.dataset.listId || null);
       if (act === 'open-add-step-modal') return openAddStepModal(btn.dataset.listId);
       if (act === 'failover-list') return simulateFailover(btn.dataset.listId);
@@ -2401,6 +2498,24 @@ Model:    ${escapeHtml(l.slug)}</div>
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') closeModal();
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openCommandPalette(); }
+    });
+
+    // Open external provider links in the OS browser. Inside the Tauri webview,
+    // target="_blank" navigation is blocked unless routed through the opener plugin.
+    document.addEventListener('click', (e) => {
+      const anchor = e.target.closest('a[target="_blank"][href]');
+      if (!anchor) return;
+      const href = anchor.getAttribute('href') || '';
+      if (!/^https?:\/\//i.test(href)) return;
+      const opener = window.__TAURI__ && window.__TAURI__.opener;
+      if (opener && typeof opener.openUrl === 'function') {
+        e.preventDefault();
+        opener.openUrl(href).catch(err => {
+          showToast('تعذر فتح الرابط في المتصفح: ' + err, 'error');
+          window.open(href, '_blank', 'noopener,noreferrer');
+        });
+      }
+      // In a normal browser, the default target="_blank" behaviour applies.
     });
 
     // Seamless Desktop Bridge: automatically binds to local Rust/SQLite engine when running inside Tauri v2

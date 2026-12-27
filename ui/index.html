@@ -27,22 +27,22 @@
 
       --border-hairline: rgba(255, 255, 255, 0.08);
       --border-strong: rgba(255, 255, 255, 0.18);
-      --border-focus: rgba(212, 255, 0, 0.55);
+      --border-focus: rgba(62, 207, 142, 0.55);
 
-      /* Signature Electric Acid-Lime Focal Accent */
-      --lime: #D4FF00;
-      --lime-hover: #E2FF4D;
-      --lime-ink: #060606;
+      /* Calm Emerald Accent (replaces the harsh acid-lime) */
+      --lime: #3ECF8E;
+      --lime-hover: #5CE0A4;
+      --lime-ink: #052E1E;
 
-      --accent: #D4FF00;
-      --accent-solid: #D4FF00;
-      --accent-soft: rgba(212, 255, 0, 0.10);
-      --accent-border: rgba(212, 255, 0, 0.32);
+      --accent: #3ECF8E;
+      --accent-solid: #3ECF8E;
+      --accent-soft: rgba(62, 207, 142, 0.10);
+      --accent-border: rgba(62, 207, 142, 0.32);
 
-      --free: #D4FF00;
-      --free-text: #D4FF00;
-      --free-soft: rgba(212, 255, 0, 0.09);
-      --free-border: rgba(212, 255, 0, 0.28);
+      --free: #3ECF8E;
+      --free-text: #7FE3B6;
+      --free-soft: rgba(62, 207, 142, 0.09);
+      --free-border: rgba(62, 207, 142, 0.28);
 
       --paid: #F59E0B;
       --paid-text: #FBBF24;
@@ -86,21 +86,21 @@
 
       --border-hairline: rgba(10, 10, 11, 0.09);
       --border-strong: rgba(10, 10, 11, 0.20);
-      --border-focus: rgba(10, 10, 11, 0.45);
+      --border-focus: rgba(5, 150, 105, 0.45);
 
-      --lime: #C8F500;
-      --lime-hover: #BAEA00;
-      --lime-ink: #050505;
+      --lime: #059669;
+      --lime-hover: #047857;
+      --lime-ink: #FFFFFF;
 
-      --accent: #0A0A0B;
-      --accent-solid: #0A0A0B;
-      --accent-soft: rgba(10, 10, 11, 0.06);
-      --accent-border: rgba(10, 10, 11, 0.22);
+      --accent: #059669;
+      --accent-solid: #047857;
+      --accent-soft: rgba(5, 150, 105, 0.08);
+      --accent-border: rgba(5, 150, 105, 0.24);
 
-      --free: #15803D;
-      --free-text: #15803D;
-      --free-soft: rgba(21, 128, 61, 0.09);
-      --free-border: rgba(21, 128, 61, 0.26);
+      --free: #047857;
+      --free-text: #047857;
+      --free-soft: rgba(4, 120, 87, 0.09);
+      --free-border: rgba(4, 120, 87, 0.26);
 
       --paid: #B45309;
       --paid-text: #B45309;
@@ -239,7 +239,7 @@
 
     .pulse-dot {
       width: 7px; height: 7px; border-radius: 50%; background: var(--lime);
-      box-shadow: 0 0 0 3px rgba(212, 255, 0, 0.22); flex-shrink: 0;
+      box-shadow: 0 0 0 3px rgba(62, 207, 142, 0.22); flex-shrink: 0;
     }
 
     /* =========================================================================
@@ -330,7 +330,7 @@
       border-radius: 20px;
       padding: 20px;
       display: flex; flex-direction: column; justify-content: space-between; gap: 16px;
-      box-shadow: 0 20px 50px -20px rgba(212, 255, 0, 0.35);
+      box-shadow: 0 20px 50px -20px rgba(62, 207, 142, 0.35);
       transition: transform 220ms var(--ease-out);
     }
     .lime-hero-card:hover { transform: translateY(-2px); }
@@ -416,7 +416,7 @@
       cursor: pointer;
       transition: border-color 180ms ease, box-shadow 180ms ease;
     }
-    .stage-dock:hover { border-color: rgba(212, 255, 0, 0.45); box-shadow: 0 0 0 3px rgba(212, 255, 0, 0.08); }
+    .stage-dock:hover { border-color: rgba(62, 207, 142, 0.45); box-shadow: 0 0 0 3px rgba(62, 207, 142, 0.08); }
     .stage-dock-send {
       width: 34px; height: 34px; border-radius: 50%;
       background: var(--lime); color: var(--lime-ink); border: none;
@@ -499,7 +499,7 @@
     .btn-free {
       background: var(--free-soft); border-color: var(--free-border); color: var(--free-text);
     }
-    .btn-free:hover:not(:disabled) { background: rgba(212, 255, 0, 0.16); }
+    .btn-free:hover:not(:disabled) { background: rgba(62, 207, 142, 0.16); }
 
     .btn-paid {
       background: var(--paid-soft); border-color: var(--paid-border); color: var(--paid-text);
@@ -602,7 +602,7 @@
       border: 1px solid var(--border-hairline); background: var(--bg-rail);
       transition: border-color 160ms ease;
     }
-    .chain-node.is-active { border-color: var(--free-border); background: rgba(212, 255, 0, 0.04); }
+    .chain-node.is-active { border-color: var(--free-border); background: rgba(62, 207, 142, 0.04); }
     .chain-node.is-active.is-paid { border-color: var(--paid-border); background: rgba(245, 158, 11, 0.05); }
     .rank-box {
       width: 34px; height: 34px; border-radius: 50%;
@@ -675,7 +675,8 @@
       background: #08080A; border: 1px solid var(--border-hairline);
       border-radius: var(--r-md); padding: 14px 16px;
       font-family: var(--font-mono); font-size: 12px; color: #E4E4E7;
-      overflow-x: auto; direction: ltr; text-align: left; line-height: 1.65; white-space: pre;
+      overflow-x: auto; direction: ltr; text-align: left; line-height: 1.65;
+      white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
     }
 
     /* =========================================================================
@@ -766,6 +767,13 @@
     .text-muted { color: var(--ink-muted); }
     .text-sec { color: var(--ink-secondary); }
     .font-bold { font-weight: 700; }
+
+    /* =========================================================================
+       TEXT OVERFLOW SAFETY (long ids, names, URLs on narrow screens)
+       ========================================================================= */
+    .metric-val, .chain-node, .key-item, .bento-title, .list-pill-card, .hud-row { min-width: 0; }
+    .sana-hero-title, .page-title, .brand-title { overflow-wrap: anywhere; }
+    .top-nav { max-width: 100%; }
 
     /* =========================================================================
        RESPONSIVE BREAKPOINTS
